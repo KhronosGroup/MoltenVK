@@ -254,8 +254,9 @@ public:
 			data = 1;
 		assert(planeCount() <= 3 && "Max plane count of any supported type is 3");
 	}
+	/** Merges in another sampler: keeps the maximum plane count (not the sum) and the non-Y'CbCr flag. */
 	void add(ImmutableSamplerPlaneInfo other) {
-		data = (data + (other.data & 0xfffffffe)) | (other.data & 1);
+		data = std::max(data & 0xfffffffe, other.data & 0xfffffffe) | ((data | other.data) & 1);
 	}
 	/** Returns the worst case size, when the full details are unknown. */
 	static ImmutableSamplerPlaneInfo MaxSize() {
