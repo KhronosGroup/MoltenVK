@@ -350,6 +350,20 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
 		device
 	);
 
+	// VK_NULL_HANDLE set layouts are legal with VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT (graphics
+	// pipeline libraries), and guest drivers send them through Venus even though MoltenVK does not advertise
+	// that extension. Such a set is empty: use one empty set layout for all of them.
+	MVKDescriptorSetLayout* emptyLayout = nullptr;
+	for (auto& dsl : ret->_descriptorSetLayouts) {
+		if (dsl) { continue; }
+		if ( !emptyLayout ) {
+			VkDescriptorSetLayoutCreateInfo emptyInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+			emptyLayout = MVKDescriptorSetLayout::Create(device, &emptyInfo);
+		}
+		dsl = emptyLayout;
+	}
+	auto setLayouts = ret->getDescriptorSetLayouts();
+
 	for (const VkPushConstantRange& range : MVKArrayRef(pCreateInfo->pPushConstantRanges, pCreateInfo->pushConstantRangeCount)) {
 		ret->_pushConstantStages |= range.stageFlags;
 		ret->_pushConstantsLength = std::max(ret->_pushConstantsLength, range.offset + range.size);
@@ -368,7 +382,7 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
 	//   - Descriptor set content
 
 	// If we are using Metal argument buffers, consume a fixed number of buffer indices for the Metal argument buffers themselves.
-	for (const MVKDescriptorSetLayout* layout : layouts) {
+	for (const MVKDescriptorSetLayout* layout : setLayouts) {
 		if (layout->argBufMode() != MVKArgumentBufferMode::Off) {
 			ret->_mtlResourceCounts.addArgumentBuffers(kMVKMaxDescriptorSetCount);
 			break;
@@ -381,16 +395,17 @@ MVKPipelineLayout* MVKPipelineLayout::Create(MVKDevice* device, const VkPipeline
 			++ret->_mtlResourceCounts.stages[stage].bufferIndex;
 	}
 
-	for (size_t i = 0; i < layouts.size(); i++) {
-		layouts[i]->retain();
+	for (size_t i = 0; i < setLayouts.size(); i++) {
+		setLayouts[i]->retain();
 		ret->_resourceIndexOffsets[i] = ret->_mtlResourceCounts;
-		MVKShaderResourceBinding count = layouts[i]->totalResourceCount();
-		if (layouts[i]->argBufMode() != MVKArgumentBufferMode::Off)
+		MVKShaderResourceBinding count = setLayouts[i]->totalResourceCount();
+		if (setLayouts[i]->argBufMode() != MVKArgumentBufferMode::Off)
 			count.clearArgumentBufferResources();
 		ret->_mtlResourceCounts += count;
-		if (layouts[i]->isPushDescriptorSetLayout())
+		if (setLayouts[i]->isPushDescriptorSetLayout())
 			ret->_pushDescriptor = i;
 	}
+	if (emptyLayout) { emptyLayout->release(); }	// Each null set retained it above.
 
 	return ret;
 }
