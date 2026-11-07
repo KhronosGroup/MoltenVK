@@ -317,6 +317,17 @@ MVKBufferView::MVKBufferView(MVKDevice* device, const VkBufferViewCreateInfo* pC
     VkDeviceSize byteCount = pCreateInfo->range;
     if (byteCount == VK_WHOLE_SIZE) { byteCount = _buffer->getByteCount() - pCreateInfo->offset; }    // Remaining bytes in buffer
     size_t blockCount = byteCount / bytesPerBlock;
+	// Validate in 64 bits, before narrowing the width or lazily constructing a Metal
+	// texture. VK_WHOLE_SIZE is subject to maxTexelBufferElements too (VUID 04059).
+	// Metal aborts, rather than returning nil, for unrepresentable texture widths.
+	uint32_t maxElements = getDeviceProperties().limits.maxTexelBufferElements;
+	if (blockCount > maxElements) {
+		setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+										   "vkCreateBufferView(): Format %d, offset %llu, range %llu resolves to %zu texels, exceeding maxTexelBufferElements %u.",
+										   pCreateInfo->format, pCreateInfo->offset, pCreateInfo->range,
+										   blockCount, maxElements));
+		return;
+	}
 
 	_textureSize.width = uint32_t(blockCount * fmtBlockSize.width);
     _textureSize.height = 1;
