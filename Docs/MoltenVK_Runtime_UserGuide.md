@@ -238,6 +238,8 @@ In addition to core *Vulkan* functionality, **MoltenVK**  also supports the foll
   - *Requires GPU Tier 2 argument buffers support.*
 - `VK_KHR_calibrated_timestamp`
   - *Requires Metal 2.2.*
+- `VK_KHR_cooperative_matrix`
+  - *Requires Metal 3.1 and an Apple family 7 GPU.*
 - `VK_KHR_copy_commands2`
 - `VK_KHR_create_renderpass2`
 - `VK_KHR_dedicated_allocation`

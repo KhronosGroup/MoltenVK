@@ -572,6 +572,12 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 				zeroInitWorkgroupMemFeatures->shaderZeroInitializeWorkgroupMemory = supportedFeats13.shaderZeroInitializeWorkgroupMemory;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
+				auto* coopMatFeatures = (VkPhysicalDeviceCooperativeMatrixFeaturesKHR*)next;
+				coopMatFeatures->cooperativeMatrix = _metalFeatures.cooperativeMatrix;
+				coopMatFeatures->cooperativeMatrixRobustBufferAccess = false;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR: {
 				auto* barycentricFeatures = (VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR*)next;
 				barycentricFeatures->fragmentShaderBarycentric = true;
@@ -1284,6 +1290,11 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 				shaderIntDotProperties->integerDotProductAccumulatingSaturating64BitMixedSignednessAccelerated = supportedProps13.integerDotProductAccumulatingSaturating64BitMixedSignednessAccelerated;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: {
+				auto* coopMatProps = (VkPhysicalDeviceCooperativeMatrixPropertiesKHR*)next;
+				coopMatProps->cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES: {
 				auto* divisorProps = (VkPhysicalDeviceVertexAttributeDivisorProperties*)next;
 				divisorProps->maxVertexAttribDivisor = supportedProps14.maxVertexAttribDivisor;
@@ -1911,6 +1922,24 @@ VkResult MVKPhysicalDevice::getCalibrateableTimeDomains(uint32_t* pTimeDomainCou
 VkResult MVKPhysicalDevice::getToolProperties(uint32_t* pToolCount, VkPhysicalDeviceToolProperties* pToolProperties) {
 	// Metal does not currently have a standard way to detect attached tools, so report nothing.
 	*pToolCount = 0;
+	return VK_SUCCESS;
+}
+
+VkResult MVKPhysicalDevice::getCooperativeMatrixProperties(uint32_t* pPropertyCount, VkCooperativeMatrixPropertiesKHR* pProperties) {
+	// Metal SIMD-group matrices are always 8x8 and SIMD-group scoped.
+	static const VkCooperativeMatrixPropertiesKHR props[] = {
+		{ VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR, nullptr, 8, 8, 8, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE, VK_SCOPE_SUBGROUP_KHR },
+		{ VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR, nullptr, 8, 8, 8, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE, VK_SCOPE_SUBGROUP_KHR },
+		{ VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR, nullptr, 8, 8, 8, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE, VK_SCOPE_SUBGROUP_KHR },
+	};
+	static const uint32_t propCnt = sizeof(props) / sizeof(props[0]);
+	if (!pProperties) {
+		*pPropertyCount = propCnt;
+		return VK_SUCCESS;
+	}
+	std::copy_n(props, min(*pPropertyCount, propCnt), pProperties);
+	if (*pPropertyCount < propCnt) { return VK_INCOMPLETE; }
+	*pPropertyCount = propCnt;
 	return VK_SUCCESS;
 }
 
@@ -2625,6 +2654,7 @@ void MVKPhysicalDevice::initMetalFeatures() {
 		_metalFeatures.samplerClampToBorder = !MVK_TVOS || mvkOSVersionIsAtLeast(16.0);
 		_metalFeatures.samplerMirrorClampToEdge = !MVK_TVOS || mvkOSVersionIsAtLeast(16.0);
 		_metalFeatures.simdReduction = true;
+		_metalFeatures.cooperativeMatrix = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0);
 	}
 
 	if (supportsMTLGPUFamily(Apple10)) {
@@ -3581,6 +3611,9 @@ void MVKPhysicalDevice::initExtensions() {
 		pWritableExtns->vk_KHR_shader_subgroup_rotate.enabled = false;
 		pWritableExtns->vk_EXT_shader_subgroup_ballot.enabled = false;
 		pWritableExtns->vk_EXT_shader_subgroup_vote.enabled = false;
+	}
+	if (!_metalFeatures.cooperativeMatrix) {
+		pWritableExtns->vk_KHR_cooperative_matrix.enabled = false;
 	}
 	if (!_metalFeatures.shaderBarycentricCoordinates) {
 		pWritableExtns->vk_KHR_fragment_shader_barycentric.enabled = false;
