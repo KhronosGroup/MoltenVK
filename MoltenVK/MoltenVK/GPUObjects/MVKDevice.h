@@ -999,15 +999,15 @@ public:
 	}
 #endif
 
-	void addResidencySet(id<MTLCommandQueue> queue) {
+	/**
+	 * Makes this device's residency set resident for the command buffer. Metal allows only
+	 * 32 residency sets per MTLCommandQueue, and MTLCommandQueues are cached per physical device
+	 * and shared by every VkDevice, so adding each device's set to the queue aborted the process
+	 * at the 33rd live VkDevice.
+	 */
+	void useResidencySet(id<MTLCommandBuffer> mtlCmdBuff) {
 #if MVK_XCODE_16
-		if (_residencySet) [queue addResidencySet:_residencySet];
-#endif
-	}
-
-	void removeResidencySet(id<MTLCommandQueue> queue) {
-#if MVK_XCODE_16
-		if (_residencySet) [queue removeResidencySet:_residencySet];
+		if (_residencySet && mtlCmdBuff) [mtlCmdBuff useResidencySet:_residencySet];
 #endif
 	}
 
