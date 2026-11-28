@@ -291,8 +291,7 @@ MVKShaderLibrary::MVKShaderLibrary(const MVKShaderLibrary& other) :
 	MVKBaseDeviceObject(other._device),
 	_owner(other._owner),
 	_maySpecializeWithMacro(other._maySpecializeWithMacro),
-	_isCompilePending(other._isCompilePending),
-	_specializationVariants(other._specializationVariants) {
+	_isCompilePending(other._isCompilePending) {
 
 	_mtlLibrary = [other._mtlLibrary retain];
 	_shaderConversionResultInfo = other._shaderConversionResultInfo;

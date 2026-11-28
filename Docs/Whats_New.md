@@ -31,6 +31,7 @@ Released TBD
 - Fix leak of the `MTLBuffer` of a host-coherent `VkDeviceMemory` that also holds a `MTLTexture`.
 - Fix pipeline cache matching incompatible shaders when the only difference was in dynamic buffer offset usage.
 - Fix pipeline creation failing when unspecialized defaults of macro specialization constants do not compile.
+- Fix crash when destroying a merged pipeline cache.
 - Update to latest SPIRV-Cross:
   - MSL: Support spec constant scope and dimensions for cooperative matrices.
 
