@@ -1411,7 +1411,27 @@ void MVKCmdClearAttachments<N>::encode(MVKCommandEncoder* cmdEncoder) {
         if (rpAttIdx != VK_ATTACHMENT_UNUSED && _shouldClearAtt[rpAttIdx]) {
 			rpsKey.enableAttachment(caIdx);
 			MTLClearColor mtlCC = pixFmts->getMTLClearColor(getClearColorValue(rpAttIdx), vkAttFmt);
-			clearColors[caIdx] = { (float)mtlCC.red, (float)mtlCC.green, (float)mtlCC.blue, (float)mtlCC.alpha};
+			switch (pixFmts->getFormatType(vkAttFmt)) {
+				case kMVKFormatColorUInt8:
+				case kMVKFormatColorUInt16:
+				case kMVKFormatColorUInt32: {
+					// Pass the raw bits, since a float cannot hold every 32-bit integer.
+					// The clear shader reads them back with as_type.
+					simd::uint4 bits = { (uint32_t)mtlCC.red, (uint32_t)mtlCC.green, (uint32_t)mtlCC.blue, (uint32_t)mtlCC.alpha };
+					memcpy(&clearColors[caIdx], &bits, sizeof(bits));
+					break;
+				}
+				case kMVKFormatColorInt8:
+				case kMVKFormatColorInt16:
+				case kMVKFormatColorInt32: {
+					simd::int4 bits = { (int32_t)mtlCC.red, (int32_t)mtlCC.green, (int32_t)mtlCC.blue, (int32_t)mtlCC.alpha };
+					memcpy(&clearColors[caIdx], &bits, sizeof(bits));
+					break;
+				}
+				default:
+					clearColors[caIdx] = { (float)mtlCC.red, (float)mtlCC.green, (float)mtlCC.blue, (float)mtlCC.alpha};
+					break;
+			}
         }
     }
 
