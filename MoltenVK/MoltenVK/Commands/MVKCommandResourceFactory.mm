@@ -378,8 +378,31 @@ id<MTLFunction> MVKCommandResourceFactory::newClearFragFunction(MVKRPSKeyClearAt
 		[msl appendLineMVK: @"    ClearColorsOut ccOut;"];
 		for (uint32_t caIdx = 0; caIdx < kMVKClearColorAttachmentCount; caIdx++) {
 			if (attKey.isAttachmentUsed(caIdx)) {
-				NSString* typeStr = getMTLFormatTypeString((MTLPixelFormat)attKey.attachmentMTLPixelFormats[caIdx]);
-				[msl appendFormat: @"    ccOut.color%u = %@4(ccIn.colors[%u]);", caIdx, typeStr, caIdx];
+				MTLPixelFormat mtlPixFmt = (MTLPixelFormat)attKey.attachmentMTLPixelFormats[caIdx];
+				NSString* typeStr = getMTLFormatTypeString(mtlPixFmt);
+				// Integer clear colors arrive as raw bits (see MVKCmdClearAttachments::encode()).
+				NSString* srcStr;
+				// Narrower types saturate, as the float conversion did before.
+				switch (getPixelFormats()->getFormatType(mtlPixFmt)) {
+					case kMVKFormatColorUInt8:
+					case kMVKFormatColorUInt16:
+						srcStr = [NSString stringWithFormat: @"min(as_type<uint4>(ccIn.colors[%u]), uint4(0xFFFF))", caIdx];
+						break;
+					case kMVKFormatColorUInt32:
+						srcStr = [NSString stringWithFormat: @"as_type<uint4>(ccIn.colors[%u])", caIdx];
+						break;
+					case kMVKFormatColorInt8:
+					case kMVKFormatColorInt16:
+						srcStr = [NSString stringWithFormat: @"clamp(as_type<int4>(ccIn.colors[%u]), int4(-32768), int4(32767))", caIdx];
+						break;
+					case kMVKFormatColorInt32:
+						srcStr = [NSString stringWithFormat: @"as_type<int4>(ccIn.colors[%u])", caIdx];
+						break;
+					default:
+						srcStr = [NSString stringWithFormat: @"ccIn.colors[%u]", caIdx];
+						break;
+				}
+				[msl appendFormat: @"    ccOut.color%u = %@4(%@);", caIdx, typeStr, srcStr];
 				[msl appendLineMVK];
 			}
 		}
