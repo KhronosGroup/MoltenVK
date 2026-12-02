@@ -397,9 +397,11 @@ kernel void cmdDrawIndirectTessConvertBuffers(const device char* srcBuff [[buffe
 	device auto& destVtx = *(device MTLDispatchThreadgroupsIndirectArguments*)dest;
 	device auto& destTC = *(device MTLDispatchThreadgroupsIndirectArguments*)(dest + sizeof(MTLDispatchThreadgroupsIndirectArguments));
 	device auto& destTE = *(device MTLDrawPatchIndirectArguments*)(dest + sizeof(MTLDispatchThreadgroupsIndirectArguments) * 2);
-	uint32_t patchCount = (src.vertexCount * src.instanceCount + inControlPointCount - 1) / inControlPointCount;
+	uint32_t patchesPerInstance = max((src.vertexCount + inControlPointCount - 1) / inControlPointCount, 1u);
+	uint32_t patchCount = patchesPerInstance * src.instanceCount;	// whole patches per instance, so PrimitiveId restarts per instance
 	params[0] = inControlPointCount;
 	params[1] = patchCount;
+	params[2] = patchesPerInstance;
 	destVtx.threadgroupsPerGrid[0] = (src.vertexCount + vtxThreadExecWidth - 1) / vtxThreadExecWidth;
 	destVtx.threadgroupsPerGrid[1] = src.instanceCount;
 	destVtx.threadgroupsPerGrid[2] = 1;
@@ -436,9 +438,11 @@ kernel void cmdDrawIndexedIndirectTessConvertBuffers(const device char* srcBuff 
 	device auto& destVtx = *(device MTLDispatchThreadgroupsIndirectArguments*)dest;
 	device auto& destTC = *(device MTLDispatchThreadgroupsIndirectArguments*)(dest + sizeof(MTLDispatchThreadgroupsIndirectArguments));
 	device auto& destTE = *(device MTLDrawPatchIndirectArguments*)(dest + sizeof(MTLDispatchThreadgroupsIndirectArguments) * 2);
-	uint32_t patchCount = (src.indexCount * src.instanceCount + inControlPointCount - 1) / inControlPointCount;
+	uint32_t patchesPerInstance = max((src.indexCount + inControlPointCount - 1) / inControlPointCount, 1u);
+	uint32_t patchCount = patchesPerInstance * src.instanceCount;	// whole patches per instance, so PrimitiveId restarts per instance
 	params[0] = inControlPointCount;
 	params[1] = patchCount;
+	params[2] = patchesPerInstance;
 	destVtx.threadgroupsPerGrid[0] = (src.indexCount + vtxThreadExecWidth - 1) / vtxThreadExecWidth;
 	destVtx.threadgroupsPerGrid[1] = src.instanceCount;
 	destVtx.threadgroupsPerGrid[2] = 1;

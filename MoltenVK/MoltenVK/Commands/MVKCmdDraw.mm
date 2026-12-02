@@ -198,11 +198,13 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
 	struct {
 		uint32_t inControlPointCount = 0;
 		uint32_t patchCount = 0;
+		uint32_t patchesPerInstance = 1;
 	} tessParams;
     uint32_t outControlPointCount = 0;
     if (pipeline->isTessellationPipeline()) {
         tessParams.inControlPointCount = cmdEncoder->getVkGraphics().getPatchControlPoints();
         outControlPointCount = pipeline->getOutputControlPointCount();
+        tessParams.patchesPerInstance = std::max(mvkCeilingDivide(_vertexCount, tessParams.inControlPointCount), 1u);
         tessParams.patchCount = mvkCeilingDivide(_vertexCount, tessParams.inControlPointCount) * _instanceCount;
     }
     if (pipeline->needsDrawIdBuffer()) {
@@ -311,6 +313,9 @@ void MVKCmdDraw::encode(MVKCommandEncoder* cmdEncoder) {
                     [cmdEncoder->_mtlRenderEncoder setTessellationFactorBuffer: tcLevelBuff->_mtlBuffer
                                                                         offset: tcLevelBuff->_offset
                                                                 instanceStride: 0];
+                    [cmdEncoder->_mtlRenderEncoder setVertexBytes: &tessParams
+                                                           length: sizeof(tessParams)
+                                                          atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessEval).ids[MVKImplicitBuffer::IndirectParams]];
                     [cmdEncoder->_mtlRenderEncoder drawPatches: outControlPointCount
                                                     patchStart: 0
                                                     patchCount: tessParams.patchCount
@@ -482,11 +487,13 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
 	struct {
 		uint32_t inControlPointCount = 0;
 		uint32_t patchCount = 0;
+		uint32_t patchesPerInstance = 1;
 	} tessParams;
     uint32_t outControlPointCount = 0;
     if (pipeline->isTessellationPipeline()) {
         tessParams.inControlPointCount = cmdEncoder->getVkGraphics().getPatchControlPoints();
         outControlPointCount = pipeline->getOutputControlPointCount();
+        tessParams.patchesPerInstance = std::max(mvkCeilingDivide(_indexCount, tessParams.inControlPointCount), 1u);
         tessParams.patchCount = mvkCeilingDivide(_indexCount, tessParams.inControlPointCount) * _instanceCount;
     }
     if (pipeline->needsDrawIdBuffer()) {
@@ -600,6 +607,9 @@ void MVKCmdDrawIndexed::encode(MVKCommandEncoder* cmdEncoder) {
                                                                 instanceStride: 0];
                     // The tessellation control shader produced output in the correct order, so there's no need to use
                     // an index buffer here.
+                    [cmdEncoder->_mtlRenderEncoder setVertexBytes: &tessParams
+                                                           length: sizeof(tessParams)
+                                                          atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessEval).ids[MVKImplicitBuffer::IndirectParams]];
                     [cmdEncoder->_mtlRenderEncoder drawPatches: outControlPointCount
                                                     patchStart: 0
                                                     patchCount: tessParams.patchCount
@@ -937,7 +947,7 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
         vertexCount = kMVKMaxDrawIndirectVertexCount;
         patchCount = mvkCeilingDivide(vertexCount, inControlPointCount);
         VkDeviceSize indirectSize = (2 * sizeof(MTLDispatchThreadgroupsIndirectArguments) + sizeof(MTLDrawPatchIndirectArguments) + sizeof(MTLStageInRegionIndirectArguments)) * _drawCount;
-		paramsIncr = std::max((size_t)dvcLimits.minUniformBufferOffsetAlignment, sizeof(uint32_t) * 2);
+		paramsIncr = std::max((size_t)dvcLimits.minUniformBufferOffsetAlignment, sizeof(uint32_t) * 3);
 		VkDeviceSize paramsSize = paramsIncr * _drawCount;
         tempIndirectBuff = cmdEncoder->getTempMTLBuffer(indirectSize, true);
         mtlIndBuff = tempIndirectBuff->_mtlBuffer;
@@ -1119,6 +1129,9 @@ void MVKCmdDrawIndirect::encode(MVKCommandEncoder* cmdEncoder) {
 							[cmdEncoder->_mtlRenderEncoder setTessellationFactorBuffer: tcLevelBuff->_mtlBuffer
 																				offset: tcLevelBuff->_offset
 																		instanceStride: 0];
+							[cmdEncoder->_mtlRenderEncoder setVertexBuffer: tcParamsBuff->_mtlBuffer
+																	offset: tcParamsBuff->_offset + drawIdx * paramsIncr
+																   atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessEval).ids[MVKImplicitBuffer::IndirectParams]];
 							[cmdEncoder->_mtlRenderEncoder drawPatches: outControlPointCount
 													  patchIndexBuffer: nil
 												patchIndexBufferOffset: 0
@@ -1303,7 +1316,7 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKI
         vertexCount = kMVKMaxDrawIndirectVertexCount;
         patchCount = mvkCeilingDivide(vertexCount, inControlPointCount);
         VkDeviceSize indirectSize = (sizeof(MTLDispatchThreadgroupsIndirectArguments) + sizeof(MTLDrawPatchIndirectArguments) + sizeof(MTLStageInRegionIndirectArguments)) * _drawCount;
-		paramsIncr = std::max((size_t)dvcLimits.minUniformBufferOffsetAlignment, sizeof(uint32_t) * 2);
+		paramsIncr = std::max((size_t)dvcLimits.minUniformBufferOffsetAlignment, sizeof(uint32_t) * 3);
 		VkDeviceSize paramsSize = paramsIncr * _drawCount;
         tempIndirectBuff = cmdEncoder->getTempMTLBuffer(indirectSize, true);
         mtlIndBuff = tempIndirectBuff->_mtlBuffer;
@@ -1507,6 +1520,9 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKI
 							[cmdEncoder->_mtlRenderEncoder setTessellationFactorBuffer: tcLevelBuff->_mtlBuffer
 																				offset: tcLevelBuff->_offset
 																		instanceStride: 0];
+							[cmdEncoder->_mtlRenderEncoder setVertexBuffer: tcParamsBuff->_mtlBuffer
+																	offset: tcParamsBuff->_offset + drawIdx * paramsIncr
+																   atIndex: pipeline->getImplicitBuffers(kMVKShaderStageTessEval).ids[MVKImplicitBuffer::IndirectParams]];
 							[cmdEncoder->_mtlRenderEncoder drawPatches: outControlPointCount
 							                          patchIndexBuffer: nil
 							                    patchIndexBufferOffset: 0
