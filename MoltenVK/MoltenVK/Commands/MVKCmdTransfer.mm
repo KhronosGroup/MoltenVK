@@ -190,8 +190,8 @@ void MVKCmdCopyImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
             VkExtent3D dstExtent = vkIC.extent;
             if (isSrcCompressed && !isDstCompressed) {
                 VkExtent2D srcBlockExtent = pixFmts->getBlockTexelSize(srcMTLPixFmt);
-                dstExtent.width /= srcBlockExtent.width;
-                dstExtent.height /= srcBlockExtent.height;
+                dstExtent.width = (dstExtent.width + srcBlockExtent.width - 1) / srcBlockExtent.width;
+                dstExtent.height = (dstExtent.height + srcBlockExtent.height - 1) / srcBlockExtent.height;
             } else if (!isSrcCompressed && isDstCompressed) {
                 VkExtent2D dstBlockExtent = pixFmts->getBlockTexelSize(dstMTLPixFmt);
                 dstExtent.width *= dstBlockExtent.width;
