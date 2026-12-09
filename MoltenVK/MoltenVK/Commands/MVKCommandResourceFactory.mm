@@ -633,6 +633,14 @@ id<MTLComputePipelineState> MVKCommandResourceFactory::newConvertUint8IndicesMTL
 	return newMTLComputePipelineState("convertUint8Indices", owner);
 }
 
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdExecuteGeneratedCommandsExpandMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdExecuteGeneratedCommandsExpand", owner);
+}
+
+id<MTLComputePipelineState> MVKCommandResourceFactory::newCmdExecuteGeneratedCommandsICBMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner) {
+	return newMTLComputePipelineState("cmdExecuteGeneratedCommandsICB", owner);
+}
+
 
 #pragma mark Support methods
 

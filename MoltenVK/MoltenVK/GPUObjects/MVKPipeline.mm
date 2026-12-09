@@ -1010,6 +1010,28 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 	return plState;
 }
 
+// Generated commands that bind vertex or index buffers draw from indirect command buffers, which need a variant of the
+// pipeline state that supports them: keep a copy of the descriptor to compile it from, should they draw with it.
+void MVKGraphicsPipeline::keepIndirectPipelineDescriptor(MTLRenderPipelineDescriptor* plDesc) {
+	if ( !_mtlPipelineState || !getEnabledExtensions().vk_EXT_device_generated_commands.enabled ) { return; }
+	[_mtlIndirectPipelineDescriptor release];
+	_mtlIndirectPipelineDescriptor = [plDesc copy];		// retained
+	_mtlIndirectPipelineDescriptor.supportIndirectCommandBuffers = YES;
+}
+
+id<MTLRenderPipelineState> MVKGraphicsPipeline::getIndirectPipelineState() {
+	lock_guard<mutex> lock(_mtlIndirectPipelineLock);
+	if ( !_mtlIndirectPipelineState && _mtlIndirectPipelineDescriptor ) {
+		MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(this);
+		_mtlIndirectPipelineState = plc->newMTLRenderPipelineState(_mtlIndirectPipelineDescriptor);	// retained
+		plc->destroy();
+		// Compile it only once, whether or not it compiled.
+		[_mtlIndirectPipelineDescriptor release];
+		_mtlIndirectPipelineDescriptor = nil;
+	}
+	return _mtlIndirectPipelineState;
+}
+
 // Either returns an existing pipeline state or compiles a new one.
 id<MTLComputePipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLComputePipelineDescriptor* plDesc,
 																	  id<MTLComputePipelineState>& plState,
@@ -1119,6 +1141,7 @@ void MVKGraphicsPipeline::initMTLRenderPipelineState(const VkGraphicsPipelineCre
 				auto count = viewCounts.cbegin();
 				adjustVertexInputForMultiview(plDesc.vertexDescriptor, pCreateInfo->pVertexInputState, *count);
 				getOrCompilePipeline(plDesc, _mtlPipelineState);
+				if (viewCounts.size() == 1) { keepIndirectPipelineDescriptor(plDesc); }
 				if (viewCounts.size() > 1) {
 					_multiviewMTLPipelineStates[*count] = _mtlPipelineState;
 					uint32_t oldCount = *count++;
@@ -1131,6 +1154,7 @@ void MVKGraphicsPipeline::initMTLRenderPipelineState(const VkGraphicsPipelineCre
 				}
 			} else {
 				getOrCompilePipeline(plDesc, _mtlPipelineState);
+				keepIndirectPipelineDescriptor(plDesc);
 			}
 			[plDesc release];																				// temp release
 		} else {
@@ -2328,6 +2352,8 @@ MVKGraphicsPipeline::~MVKGraphicsPipeline() {
 		[_mtlTessVertexStageIndex32State release];
 		[_mtlTessControlStageState release];
 		[_mtlPipelineState release];
+		[_mtlIndirectPipelineDescriptor release];
+		[_mtlIndirectPipelineState release];
 		if (_ownsVertexModule) delete _vertexModule;
 		if (_ownsTessCtlModule) delete _tessCtlModule;
 		if (_ownsTessEvalModule) delete _tessEvalModule;

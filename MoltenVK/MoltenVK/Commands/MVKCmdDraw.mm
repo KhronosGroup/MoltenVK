@@ -779,8 +779,16 @@ VkResult MVKCmdDrawIndirect::setContent(MVKCommandBuffer* cmdBuff,
 										uint32_t drawCount,
 										uint32_t stride) {
 	MVKBuffer* mvkBuffer = (MVKBuffer*)buffer;
-	_mtlIndirectBuffer = mvkBuffer->getMTLBuffer();
-	_mtlIndirectBufferOffset = mvkBuffer->getMTLBufferOffset() + offset;
+	return setContent(cmdBuff, mvkBuffer->getMTLBuffer(), mvkBuffer->getMTLBufferOffset() + offset, drawCount, stride);
+}
+
+VkResult MVKCmdDrawIndirect::setContent(MVKCommandBuffer* cmdBuff,
+										id<MTLBuffer> indirectMTLBuff,
+										VkDeviceSize indirectMTLBuffOffset,
+										uint32_t drawCount,
+										uint32_t stride) {
+	_mtlIndirectBuffer = indirectMTLBuff;
+	_mtlIndirectBufferOffset = indirectMTLBuffOffset;
 	_mtlIndirectBufferStride = stride;
 	_drawCount = drawCount;
 	_mtlCountBuffer = nil;
@@ -1534,4 +1542,395 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKI
             }
         }
     }
+}
+
+
+#pragma mark -
+#pragma mark MVKCmdExecuteGeneratedCommands
+
+VkResult MVKCmdExecuteGeneratedCommands::setContent(MVKCommandBuffer* cmdBuff,
+													VkBool32 isPreprocessed,
+													const VkGeneratedCommandsInfoEXT* pInfo) {
+	MVKDevice* mvkDev = cmdBuff->getDevice();
+	_layout = (MVKIndirectCommandsLayout*)pInfo->indirectCommandsLayout;
+	_maxSequenceCount = pInfo->maxSequenceCount;
+	VkDeviceSize offset = 0;
+	MVKBuffer* stream = mvkDev->getBufferAtAddress(pInfo->indirectAddress, offset);
+	if ( !stream ) {
+		return cmdBuff->reportError(VK_ERROR_INITIALIZATION_FAILED, "vkCmdExecuteGeneratedCommandsEXT(): No buffer at the indirect address.");
+	}
+	_mtlStream = stream->getMTLBuffer();
+	_mtlStreamOffset = stream->getMTLBufferOffset() + offset;
+	_mtlCount = nil;
+	_mtlCountOffset = 0;
+	if (pInfo->sequenceCountAddress) {
+		MVKBuffer* count = mvkDev->getBufferAtAddress(pInfo->sequenceCountAddress, offset, sizeof(uint32_t));
+		if ( !count ) {
+			return cmdBuff->reportError(VK_ERROR_INITIALIZATION_FAILED, "vkCmdExecuteGeneratedCommandsEXT(): No buffer at the sequence count address.");
+		}
+		_mtlCount = count->getMTLBuffer();
+		_mtlCountOffset = count->getMTLBufferOffset() + offset;
+	}
+	return VK_SUCCESS;
+}
+
+// Forwards everything to a render encoder, recording the vertex and fragment buffers bound (bytes are copied to
+// temporary buffers), for the draws of generated commands from an indirect command buffer, which bind every buffer.
+struct MVKDGCCapturedBuffer {
+	id<MTLBuffer> buffer;
+	NSUInteger offset;
+	NSUInteger stride;
+	bool hasStride;
+};
+
+@interface MVKDGCBindingCapture : NSProxy {
+@public
+	id<MTLRenderCommandEncoder> _target;
+	MVKCommandEncoder* _cmdEncoder;
+	MVKDGCCapturedBuffer _vertex[kMVKMaxBufferCount];
+	MVKDGCCapturedBuffer _fragment[kMVKMaxBufferCount];
+	uint32_t _vertexMask;
+	uint32_t _fragmentMask;
+}
+@end
+
+@implementation MVKDGCBindingCapture
+
+static void mvkDGCCapture(MVKDGCCapturedBuffer* buffers, uint32_t& mask, NSUInteger index,
+						  id<MTLBuffer> buffer, NSUInteger offset, NSUInteger stride, bool hasStride) {
+	if (index >= kMVKMaxBufferCount) { return; }
+	if (buffer) {
+		buffers[index] = { buffer, offset, stride, hasStride };
+		mask |= 1u << index;
+	} else {
+		mask &= ~(1u << index);
+	}
+}
+
+- (id) forwardingTargetForSelector: (SEL) sel { return _target; }
+- (NSMethodSignature*) methodSignatureForSelector: (SEL) sel { return [(NSObject*)_target methodSignatureForSelector: sel]; }
+- (void) forwardInvocation: (NSInvocation*) invocation { [invocation invokeWithTarget: _target]; }
+- (BOOL) respondsToSelector: (SEL) sel { return [_target respondsToSelector: sel]; }
+- (BOOL) conformsToProtocol: (Protocol*) protocol { return [_target conformsToProtocol: protocol]; }
+
+- (void) setVertexBuffer: (id<MTLBuffer>) buffer offset: (NSUInteger) offset atIndex: (NSUInteger) index {
+	mvkDGCCapture(_vertex, _vertexMask, index, buffer, offset, 0, false);
+	[_target setVertexBuffer: buffer offset: offset atIndex: index];
+}
+- (void) setVertexBuffer: (id<MTLBuffer>) buffer offset: (NSUInteger) offset attributeStride: (NSUInteger) stride atIndex: (NSUInteger) index {
+	mvkDGCCapture(_vertex, _vertexMask, index, buffer, offset, stride, true);
+	[_target setVertexBuffer: buffer offset: offset attributeStride: stride atIndex: index];
+}
+- (void) setVertexBufferOffset: (NSUInteger) offset atIndex: (NSUInteger) index {
+	if (index < kMVKMaxBufferCount) { _vertex[index].offset = offset; }
+	[_target setVertexBufferOffset: offset atIndex: index];
+}
+- (void) setVertexBufferOffset: (NSUInteger) offset attributeStride: (NSUInteger) stride atIndex: (NSUInteger) index {
+	if (index < kMVKMaxBufferCount) { _vertex[index].offset = offset; _vertex[index].stride = stride; }
+	[_target setVertexBufferOffset: offset attributeStride: stride atIndex: index];
+}
+- (void) setVertexBuffers: (const id<MTLBuffer>*) buffers offsets: (const NSUInteger*) offsets withRange: (NSRange) range {
+	for (NSUInteger i = 0; i < range.length; i++) { mvkDGCCapture(_vertex, _vertexMask, range.location + i, buffers[i], offsets[i], 0, false); }
+	[_target setVertexBuffers: buffers offsets: offsets withRange: range];
+}
+- (void) setVertexBytes: (const void*) bytes length: (NSUInteger) length atIndex: (NSUInteger) index {
+	const MVKMTLBufferAllocation* alloc = _cmdEncoder->copyToTempMTLBufferAllocation(bytes, length);
+	mvkDGCCapture(_vertex, _vertexMask, index, alloc->_mtlBuffer, alloc->_offset, 0, false);
+	[_target setVertexBytes: bytes length: length atIndex: index];
+}
+- (void) setVertexBytes: (const void*) bytes length: (NSUInteger) length attributeStride: (NSUInteger) stride atIndex: (NSUInteger) index {
+	const MVKMTLBufferAllocation* alloc = _cmdEncoder->copyToTempMTLBufferAllocation(bytes, length);
+	mvkDGCCapture(_vertex, _vertexMask, index, alloc->_mtlBuffer, alloc->_offset, stride, true);
+	[_target setVertexBytes: bytes length: length attributeStride: stride atIndex: index];
+}
+- (void) setFragmentBuffer: (id<MTLBuffer>) buffer offset: (NSUInteger) offset atIndex: (NSUInteger) index {
+	mvkDGCCapture(_fragment, _fragmentMask, index, buffer, offset, 0, false);
+	[_target setFragmentBuffer: buffer offset: offset atIndex: index];
+}
+- (void) setFragmentBufferOffset: (NSUInteger) offset atIndex: (NSUInteger) index {
+	if (index < kMVKMaxBufferCount) { _fragment[index].offset = offset; }
+	[_target setFragmentBufferOffset: offset atIndex: index];
+}
+- (void) setFragmentBuffers: (const id<MTLBuffer>*) buffers offsets: (const NSUInteger*) offsets withRange: (NSRange) range {
+	for (NSUInteger i = 0; i < range.length; i++) { mvkDGCCapture(_fragment, _fragmentMask, range.location + i, buffers[i], offsets[i], 0, false); }
+	[_target setFragmentBuffers: buffers offsets: offsets withRange: range];
+}
+- (void) setFragmentBytes: (const void*) bytes length: (NSUInteger) length atIndex: (NSUInteger) index {
+	const MVKMTLBufferAllocation* alloc = _cmdEncoder->copyToTempMTLBufferAllocation(bytes, length);
+	mvkDGCCapture(_fragment, _fragmentMask, index, alloc->_mtlBuffer, alloc->_offset, 0, false);
+	[_target setFragmentBytes: bytes length: length atIndex: index];
+}
+
+@end
+
+// These match the structures of the cmdExecuteGeneratedCommands kernels (MVKCommandPipelineStateFactoryShaderSource.h).
+struct MVKDGCParams {
+	uint32_t sequenceCount;
+	uint32_t stride;
+	uint32_t pushConstantsStride;
+	uint32_t pushConstantsSize;
+	uint32_t argsSize;
+	uint32_t actionOffset;
+	uint32_t tokenCount;
+	uint32_t hasCount;
+};
+
+struct MVKDGCBufferEntry {
+	uint64_t address;
+	uint32_t stride;
+	uint32_t flags;		// 1: the sequence's push constants (address + sequence * pushConstantsStride); 2: with a stride.
+};
+
+struct MVKDGCBindings {
+	MVKDGCBufferEntry vertexBuffers[kMVKMaxBufferCount];
+	MVKDGCBufferEntry fragmentBuffers[kMVKMaxBufferCount];
+	uint64_t indexAddress;
+	uint32_t indexType;
+	uint32_t primitiveType;
+	uint32_t vertexMask;
+	uint32_t fragmentMask;
+	uint32_t pushConstantsStride;
+	uint32_t viewCount;
+};
+
+struct MVKDGCVertexBufferToken {
+	uint32_t streamOffset;
+	uint32_t index;
+	uint32_t hasStride;
+	uint32_t pad;
+};
+
+struct MVKDGCICBParams {
+	uint32_t sequenceCount;
+	uint32_t stride;
+	uint32_t actionOffset;
+	uint32_t isIndexed;
+	uint32_t hasCount;
+	uint32_t vertexBufferTokenCount;
+	uint32_t indexBufferStreamOffset;
+	uint32_t indexBufferDXGI;
+};
+
+// Returns the variant of the pipeline that draws from an indirect command buffer, if it can, or nil.
+static id<MTLRenderPipelineState> mvkGetDGCIndirectPipelineState(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline) {
+	if ( !pipeline || pipeline->isTessellationPipeline() || pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ) { return nil; }
+	// Multiview draws each view as an instance, or each in a Metal pass of its own.
+	if (cmdEncoder->getSubpass()->isMultiview() && !cmdEncoder->getPhysicalDevice()->canUseInstancingForMultiview()) { return nil; }
+	return pipeline->getIndirectPipelineState();
+}
+
+void MVKCmdExecuteGeneratedCommands::encode(MVKCommandEncoder* cmdEncoder) {
+	if ( !_maxSequenceCount || !_layout || _layout->_actionType == VK_INDIRECT_COMMANDS_TOKEN_TYPE_MAX_ENUM_EXT ) { return; }
+
+	bool isDispatch = _layout->_actionType == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT;
+	bool isIndexed = _layout->_actionType == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT;
+	if ( !isDispatch ) { cmdEncoder->restartMetalRenderPassIfNeeded(); }
+
+	uint32_t argsSize;
+	switch (_layout->_actionType) {
+		case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT:         argsSize = sizeof(VkDrawIndirectCommand); break;
+		case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT: argsSize = sizeof(VkDrawIndexedIndirectCommand); break;
+		default:                                               argsSize = sizeof(VkDispatchIndirectCommand); break;
+	}
+	// Each sequence's push constants are the current ones, with the tokens' ranges set.
+	const auto& pushConstants = cmdEncoder->getState().vkShared()._pushConstants;
+	uint32_t pcSize = (std::max<uint32_t>((uint32_t)pushConstants.size(), _layout->_pushConstantsSize) + 3) & ~3u;
+	uint32_t pcStride = _layout->_pushConstantTokens.empty() ? 0 : (pcSize + 15) & ~15u;
+	auto* args = cmdEncoder->getTempMTLBuffer(_maxSequenceCount * argsSize, true);
+	auto* pcBuff = pcStride ? cmdEncoder->getTempMTLBuffer(_maxSequenceCount * pcStride, true) : nullptr;
+
+	// Sequences that bind vertex or index buffers draw from an indirect command buffer that a kernel encodes.
+	id<MTLRenderPipelineState> icbPipelineState = nil;
+	id<MTLIndirectCommandBuffer> icb = nil;
+	const MVKMTLBufferAllocation* icbBindings = nullptr;
+	MVKGraphicsPipeline* pipeline = cmdEncoder->getGraphicsPipeline();
+	if ( !isDispatch && _layout->hasBufferTokens() ) {
+		icbPipelineState = mvkGetDGCIndirectPipelineState(cmdEncoder, pipeline);
+		if (icbPipelineState) {
+			icb = cmdEncoder->getDevice()->acquireDGCIndirectCommandBuffer(_maxSequenceCount);	// retained
+			icbBindings = cmdEncoder->getTempMTLBuffer(sizeof(MVKDGCBindings));
+		}
+		if ( !icb ) {
+			static bool warned = false;
+			if ( !warned ) {
+				warned = true;
+				MVKLogWarn("vkCmdExecuteGeneratedCommandsEXT(): Vertex and index buffer tokens can't be applied with this pipeline, and are ignored.");
+			}
+		}
+	}
+
+	// The indirect command buffer's draws read the bound index buffer, which Metal can't read 8-bit indices from.
+	MVKIndexMTLBufferBinding indexBuffer = cmdEncoder->getVkGraphics()._indexBuffer;
+	if (icb && isIndexed && _layout->_indexBufferStreamOffset == ~0u && indexBuffer.mtlBuffer && indexBuffer.vkIndexType == VK_INDEX_TYPE_UINT8) {
+		auto* converted = convertUint8IndexBuffer(cmdEncoder, indexBuffer);
+		indexBuffer.mtlBuffer = converted->_mtlBuffer;
+		indexBuffer.offset = converted->_offset;
+	}
+
+	bool isRendering = cmdEncoder->_mtlRenderEncoder != nil;
+	if (isRendering) { cmdEncoder->encodeStoreActions(true); }
+	id<MTLComputeCommandEncoder> mtlEncoder = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDrawIndirectConvertBuffers);
+	auto& mtlCompute = cmdEncoder->getMtlCompute();
+	id<MTLComputePipelineState> expandState = cmdEncoder->getCommandEncodingPool()->getCmdExecuteGeneratedCommandsExpandMTLComputePipelineState();
+	mtlCompute.bindPipeline(mtlEncoder, expandState);
+	mtlCompute.bindBuffer(mtlEncoder, _mtlStream, _mtlStreamOffset, 0);
+	mtlCompute.bindBuffer(mtlEncoder, _mtlCount ? _mtlCount : args->_mtlBuffer, _mtlCount ? _mtlCountOffset : args->_offset, 1);
+	MVKDGCParams params = { _maxSequenceCount, _layout->_stride, pcStride, pcSize, argsSize, _layout->_actionOffset,
+							(uint32_t)_layout->_pushConstantTokens.size(), _mtlCount != nil };
+	mtlCompute.bindBytes(mtlEncoder, &params, sizeof(params), 2);
+	MVKIndirectCommandsLayout::PushConstantToken noPCToken = {};
+	mtlCompute.bindBytes(mtlEncoder, params.tokenCount ? (const void*)_layout->_pushConstantTokens.data() : &noPCToken,
+						 std::max<size_t>(params.tokenCount, 1) * sizeof(noPCToken), 3);
+	MVKSmallVector<uint8_t, 256> basePushConstants(std::max<uint32_t>(pcSize, 4), 0);
+	if ( !pushConstants.empty() ) { memcpy(basePushConstants.data(), pushConstants.data(), pushConstants.size()); }
+	mtlCompute.bindBytes(mtlEncoder, basePushConstants.data(), basePushConstants.size(), 4);
+	mtlCompute.bindBuffer(mtlEncoder, args->_mtlBuffer, args->_offset, 5);
+	mtlCompute.bindBuffer(mtlEncoder, pcBuff ? pcBuff->_mtlBuffer : args->_mtlBuffer, pcBuff ? pcBuff->_offset : args->_offset, 6);
+	[mtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(_maxSequenceCount, expandState.threadExecutionWidth), 1, 1)
+			   threadsPerThreadgroup: MTLSizeMake(expandState.threadExecutionWidth, 1, 1)];
+
+	if (icb) {
+		// The kernel reads the bindings, which are filled in once the render pass begins again and binds them all.
+		id<MTLComputePipelineState> icbState = cmdEncoder->getCommandEncodingPool()->getCmdExecuteGeneratedCommandsICBMTLComputePipelineState();
+		bool dynamicStride = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
+		MVKSmallVector<MVKDGCVertexBufferToken, 4> vbTokens;
+		for (auto& tok : _layout->_vertexBufferTokens) {
+			vbTokens.push_back({ tok.streamOffset, pipeline->getMetalBufferIndexForVertexAttributeBinding(tok.binding), dynamicStride, 0 });
+		}
+		MVKDGCVertexBufferToken noVBToken = {};
+		MVKDGCICBParams icbParams = { _maxSequenceCount, _layout->_stride, _layout->_actionOffset, isIndexed, _mtlCount != nil,
+									  (uint32_t)vbTokens.size(), _layout->_indexBufferStreamOffset, _layout->_indexBufferDXGI };
+		MTLResourceID icbID = icb.gpuResourceID;
+		mtlCompute.bindPipeline(mtlEncoder, icbState);
+		mtlCompute.bindBytes(mtlEncoder, &icbID, sizeof(icbID), 0);
+		mtlCompute.bindBuffer(mtlEncoder, _mtlStream, _mtlStreamOffset, 1);
+		mtlCompute.bindBuffer(mtlEncoder, _mtlCount ? _mtlCount : args->_mtlBuffer, _mtlCount ? _mtlCountOffset : args->_offset, 2);
+		mtlCompute.bindBytes(mtlEncoder, &icbParams, sizeof(icbParams), 3);
+		mtlCompute.bindBytes(mtlEncoder, vbTokens.empty() ? &noVBToken : vbTokens.data(), std::max<size_t>(vbTokens.size(), 1) * sizeof(noVBToken), 4);
+		mtlCompute.bindBuffer(mtlEncoder, icbBindings->_mtlBuffer, icbBindings->_offset, 5);
+		[mtlEncoder useResource: icb usage: MTLResourceUsageWrite];
+		[mtlEncoder dispatchThreadgroups: MTLSizeMake(mvkCeilingDivide<NSUInteger>(_maxSequenceCount, icbState.threadExecutionWidth), 1, 1)
+				   threadsPerThreadgroup: MTLSizeMake(icbState.threadExecutionWidth, 1, 1)];
+	}
+	// The kernels' buffers took the places of the descriptor sets' and others the Vulkan state still has bound there.
+	mtlCompute.reset();
+	if (isRendering) { cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass); }
+
+	if (icb) {
+		encodeIndirectCommandBuffer(cmdEncoder, icb, icbPipelineState, icbBindings, indexBuffer, pcBuff, pcStride);
+	} else {
+		encodeSequences(cmdEncoder, args, argsSize, pcBuff, pcStride);
+	}
+}
+
+// Each sequence as a draw or dispatch of its own, with its push constants of pcBuff (if any) and its arguments of args.
+void MVKCmdExecuteGeneratedCommands::encodeSequences(MVKCommandEncoder* cmdEncoder,
+													 const MVKMTLBufferAllocation* args,
+													 uint32_t argsSize,
+													 const MVKMTLBufferAllocation* pcBuff,
+													 uint32_t pcStride) {
+	for (uint32_t i = 0; i < _maxSequenceCount; i++) {
+		if (pcBuff) { cmdEncoder->getState().setPushConstantsBuffer(pcBuff->_mtlBuffer, pcBuff->_offset + i * pcStride); }
+		NSUInteger argsOffset = args->_offset + i * argsSize;
+		switch (_layout->_actionType) {
+			case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT: {
+				MVKCmdDrawIndirect cmd;
+				cmd.setContent(cmdEncoder->_cmdBuffer, args->_mtlBuffer, argsOffset, 1, argsSize);
+				cmd.encode(cmdEncoder);
+				break;
+			}
+			case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT: {
+				MVKCmdDrawIndexedIndirect cmd;
+				cmd.setContent(cmdEncoder->_cmdBuffer, args->_mtlBuffer, argsOffset, 1, argsSize);
+				cmd.encode(cmdEncoder);
+				break;
+			}
+			default:
+				cmdEncoder->finalizeDispatchState();
+				[cmdEncoder->getMTLComputeEncoder(kMVKCommandUseDispatch) dispatchThreadgroupsWithIndirectBuffer: args->_mtlBuffer
+																							indirectBufferOffset: argsOffset
+																						   threadsPerThreadgroup: cmdEncoder->getComputePipeline()->getThreadgroupSize()];
+				break;
+		}
+	}
+	if (pcBuff) { cmdEncoder->getState().setPushConstantsBuffer(nil, 0); }
+}
+
+// Runs the indirect command buffer that the kernel encodes from the stream, with every buffer the bound pipeline
+// uses captured into icbBindings, which the kernel reads. Push constants of pcBuff, if any, advance by pcStride a draw.
+void MVKCmdExecuteGeneratedCommands::encodeIndirectCommandBuffer(MVKCommandEncoder* cmdEncoder,
+																 id<MTLIndirectCommandBuffer> icb,
+																 id<MTLRenderPipelineState> icbPipelineState,
+																 const MVKMTLBufferAllocation* icbBindings,
+																 const MVKIndexMTLBufferBinding& indexBuffer,
+																 const MVKMTLBufferAllocation* pcBuff,
+																 uint32_t pcStride) {
+	// The render pass just began again, so preparing the draw binds everything the pipeline uses: capture it.
+	if (pcBuff) { cmdEncoder->getState().setPushConstantsBuffer(pcBuff->_mtlBuffer, pcBuff->_offset); }
+	id<MTLRenderCommandEncoder> mtlRender = cmdEncoder->_mtlRenderEncoder;
+	MVKDGCBindingCapture* capture = [MVKDGCBindingCapture alloc];	// retained
+	capture->_target = mtlRender;
+	capture->_cmdEncoder = cmdEncoder;
+	capture->_vertexMask = capture->_fragmentMask = 0;
+	cmdEncoder->_mtlRenderEncoder = (id<MTLRenderCommandEncoder>)capture;
+	cmdEncoder->finalizeDrawState(kMVKGraphicsStageRasterization);
+	cmdEncoder->_mtlRenderEncoder = mtlRender;
+
+	auto* bindings = (MVKDGCBindings*)icbBindings->getContents();
+	mvkClear(bindings);
+	auto fill = [&](MVKDGCBufferEntry* entries, const MVKDGCCapturedBuffer* captured, uint32_t mask) {
+		for (uint32_t i = 0; i < kMVKMaxBufferCount; i++) {
+			if ( !(mask & (1u << i)) ) { continue; }
+			const auto& c = captured[i];
+			bool isPushConstants = pcBuff && c.buffer == pcBuff->_mtlBuffer && c.offset == pcBuff->_offset;
+			entries[i] = { c.buffer.gpuAddress + c.offset, (uint32_t)c.stride, (isPushConstants ? 1u : 0u) | (c.hasStride ? 2u : 0u) };
+			[mtlRender useResource: c.buffer usage: MTLResourceUsageRead stages: MTLRenderStageVertex | MTLRenderStageFragment];
+		}
+	};
+	fill(bindings->vertexBuffers, capture->_vertex, capture->_vertexMask);
+	fill(bindings->fragmentBuffers, capture->_fragment, capture->_fragmentMask);
+	bindings->vertexMask = capture->_vertexMask;
+	bindings->fragmentMask = capture->_fragmentMask;
+	[capture release];
+
+	// Each sequence is a draw of its own, so its draw index is 0.
+	MVKGraphicsPipeline* pipeline = cmdEncoder->getGraphicsPipeline();
+	if (pipeline->needsDrawIdBuffer()) {
+		uint32_t drawID = 0;
+		const MVKMTLBufferAllocation* drawIDAlloc = cmdEncoder->copyToTempMTLBufferAllocation(&drawID, sizeof(drawID));
+		uint32_t idx = pipeline->getImplicitBuffers(kMVKShaderStageVertex).ids[MVKImplicitBuffer::DrawId];
+		bindings->vertexBuffers[idx] = { drawIDAlloc->_mtlBuffer.gpuAddress + drawIDAlloc->_offset, 0, 0 };
+		bindings->vertexMask |= 1u << idx;
+		[mtlRender useResource: drawIDAlloc->_mtlBuffer usage: MTLResourceUsageRead stages: MTLRenderStageVertex];
+	}
+	bindings->pushConstantsStride = pcStride;
+	bindings->primitiveType = (uint32_t)cmdEncoder->getMtlGraphics().getPrimitiveType();
+	auto* subpass = cmdEncoder->getSubpass();
+	bindings->viewCount = subpass->isMultiview() ? subpass->getViewCountInMetalPass(cmdEncoder->getMultiviewPassIndex()) : 1;
+	if (indexBuffer.mtlBuffer) {
+		bindings->indexAddress = indexBuffer.mtlBuffer.gpuAddress + indexBuffer.offset;
+		bindings->indexType = indexBuffer.mtlIndexType;
+		[mtlRender useResource: indexBuffer.mtlBuffer usage: MTLResourceUsageRead stages: MTLRenderStageVertex];
+	}
+
+	// The tokens' buffers are found by address, so every GPU-addressable buffer must be resident to the vertex stage.
+	auto& mtlShared = cmdEncoder->getState().mtlShared();
+	cmdEncoder->getDevice()->encodeGPUAddressableBuffers(mtlShared._useResource, MVKResourceUsageStages::Vertex);
+	mtlShared._useResource.bindAndResetGraphics(mtlRender);
+
+	[mtlRender setRenderPipelineState: icbPipelineState];
+	[mtlRender useResource: icb usage: MTLResourceUsageRead stages: MTLRenderStageVertex | MTLRenderStageFragment];
+	[mtlRender executeCommandsInBuffer: icb withRange: NSMakeRange(0, _maxSequenceCount)];
+	[mtlRender setRenderPipelineState: cmdEncoder->getMtlGraphics()._pipeline];
+
+	// The draws set buffers of their own: bind them all again for the next draw.
+	auto& mtlGraphics = cmdEncoder->getMtlGraphics();
+	for (auto stage : { MVKMetalGraphicsStage::Vertex, MVKMetalGraphicsStage::Fragment }) {
+		mtlGraphics._exists[stage].buffers.reset();
+		mtlGraphics._exists[stage].descriptorSetData.reset();
+	}
+	if (pcBuff) { cmdEncoder->getState().setPushConstantsBuffer(nil, 0); }
+
+	MVKDevice* device = cmdEncoder->getDevice();
+	[cmdEncoder->_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer>) { device->releaseDGCIndirectCommandBuffer(icb); }];
 }

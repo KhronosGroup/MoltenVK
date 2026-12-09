@@ -71,6 +71,7 @@ class MVKCommandPool;
 class MVKCommandEncoder;
 class MVKCommandResourceFactory;
 class MVKPrivateDataSlot;
+class MVKIndirectCommandsLayout;
 struct MVKUseResourceHelper;
 enum class MVKResourceUsageStages : uint8_t;
 
@@ -864,11 +865,32 @@ public:
 	void destroyPrivateDataSlot(VkPrivateDataSlot privateDataSlot,
 								const VkAllocationCallbacks* pAllocator);
 
+	MVKIndirectCommandsLayout* createIndirectCommandsLayout(const VkIndirectCommandsLayoutCreateInfoEXT* pCreateInfo,
+															const VkAllocationCallbacks* pAllocator);
+	void destroyIndirectCommandsLayout(MVKIndirectCommandsLayout* layout,
+									   const VkAllocationCallbacks* pAllocator);
+
 
 #pragma mark Operations
 
 	/** Tell the GPU to be ready to use any of the GPU-addressable buffers. */
 	void encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVKResourceUsageStages stage);
+
+	/**
+	 * Returns the GPU-addressable buffer that holds requiredSize bytes from the device address, and sets offset
+	 * to the address's offset in it, or returns null if there is none.
+	 */
+	MVKBuffer* getBufferAtAddress(VkDeviceAddress address, VkDeviceSize& offset, VkDeviceSize requiredSize = 1);
+
+	/**
+	 * Returns an indirect command buffer of draws for vkCmdExecuteGeneratedCommandsEXT(), with room for at least
+	 * maxCommandCount commands, from a pool, to which releaseDGCIndirectCommandBuffer() returns it once the GPU is
+	 * done with it. Returns nil if one can't be made.
+	 */
+	id<MTLIndirectCommandBuffer> acquireDGCIndirectCommandBuffer(uint32_t maxCommandCount);
+
+	/** Returns an indirect command buffer that acquireDGCIndirectCommandBuffer() returned to the pool. */
+	void releaseDGCIndirectCommandBuffer(id<MTLIndirectCommandBuffer> icb);
 
 	/** Adds the specified host semaphore to be woken upon device loss. */
 	void addSemaphore(MVKSemaphoreImpl* sem4);
@@ -1098,6 +1120,9 @@ protected:
 	MVKSmallVector<MVKSmallVector<MVKQueue*, kMVKQueueCountPerQueueFamily>, kMVKQueueFamilyCount> _queuesByQueueFamilyIndex;
 	MVKSmallVector<MVKResource*> _resources;
 	MVKSmallVector<MVKBuffer*> _gpuAddressableBuffers;
+	MVKSmallVector<id<MTLIndirectCommandBuffer>> _dgcFreeICBs;	// retained
+	uint64_t _dgcFreeICBBytes = 0;
+	std::mutex _dgcICBLock;
 	MVKSmallVector<MVKPrivateDataSlot*> _privateDataSlots;
 	MVKSmallVector<bool> _privateDataSlotsAvailability;
 	MVKSmallVector<MVKSemaphoreImpl*> _awaitingSemaphores;
@@ -1272,6 +1297,53 @@ protected:
 	void propagateDebugName() override {}
 
 	std::unordered_map<uint64_t, uint64_t> _privateData;
+};
+
+
+#pragma mark -
+#pragma mark MVKIndirectCommandsLayout
+
+/** A VkIndirectCommandsLayoutEXT (VK_EXT_device_generated_commands): the tokens of each sequence of the stream. */
+class MVKIndirectCommandsLayout : public MVKVulkanAPIDeviceObject {
+
+public:
+
+	/** Returns the Vulkan type of this object. */
+	VkObjectType getVkObjectType() override { return VK_OBJECT_TYPE_INDIRECT_COMMANDS_LAYOUT_EXT; }
+
+	/** Returns the debug report object type of this object. */
+	VkDebugReportObjectTypeEXT getVkDebugReportObjectType() override { return VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT; }
+
+	/** A token that sets push constants, from the stream (PUSH_CONSTANT) or to the sequence index (SEQUENCE_INDEX). */
+	struct PushConstantToken {
+		uint32_t streamOffset;	// ~0u for the sequence index.
+		uint32_t offset;
+		uint32_t size;
+		uint32_t pad;
+	};
+
+	/** A token that binds a vertex buffer (VkBindVertexBufferIndirectCommandEXT) to a binding. */
+	struct VertexBufferToken {
+		uint32_t streamOffset;
+		uint32_t binding;
+	};
+
+	MVKSmallVector<PushConstantToken, 4> _pushConstantTokens;
+	MVKSmallVector<VertexBufferToken, 2> _vertexBufferTokens;
+	VkIndirectCommandsTokenTypeEXT _actionType = VK_INDIRECT_COMMANDS_TOKEN_TYPE_MAX_ENUM_EXT;
+	uint32_t _actionOffset = 0;
+	uint32_t _stride = 0;
+	uint32_t _pushConstantsSize = 0;			// The end of the push constant ranges the tokens set.
+	uint32_t _indexBufferStreamOffset = ~0u;	// A token that binds the index buffer (VkBindIndexBufferIndirectCommandEXT), if any.
+	bool _indexBufferDXGI = false;				// The index buffer token's index type is a DXGI_FORMAT.
+
+	/** Returns whether the sequences bind vertex or index buffers. */
+	bool hasBufferTokens() const { return !_vertexBufferTokens.empty() || _indexBufferStreamOffset != ~0u; }
+
+	MVKIndirectCommandsLayout(MVKDevice* device, const VkIndirectCommandsLayoutCreateInfoEXT* pCreateInfo);
+
+protected:
+	void propagateDebugName() override {}
 };
 
 

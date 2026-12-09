@@ -687,6 +687,12 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 				depthFeatures->depthClipEnable = true;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT: {
+				auto* dgcFeatures = (VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT*)next;
+				dgcFeatures->deviceGeneratedCommands = true;
+				dgcFeatures->dynamicGeneratedPipelineLayout = false;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: {
 				auto* extDynState = (VkPhysicalDeviceExtendedDynamicStateFeaturesEXT*)next;
 				extDynState->extendedDynamicState = true;
@@ -1298,6 +1304,25 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT: {
 				auto* extDynState3Props = (VkPhysicalDeviceExtendedDynamicState3PropertiesEXT*)next;
 				extDynState3Props->dynamicPrimitiveTopologyUnrestricted = false;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT: {
+				// No stage binds pipelines or shader objects indirectly, so no indirect execution set can be made,
+				// and tessellation pipelines can't take generated commands. maxIndirectPipelineCount is the minimum required.
+				auto* dgcProps = (VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT*)next;
+				dgcProps->maxIndirectPipelineCount = 1u << 12;
+				dgcProps->maxIndirectShaderObjectCount = 0;
+				dgcProps->maxIndirectSequenceCount = 1u << 20;
+				dgcProps->maxIndirectCommandsTokenCount = 64;
+				dgcProps->maxIndirectCommandsTokenOffset = 2047;
+				dgcProps->maxIndirectCommandsIndirectStride = 2048;
+				dgcProps->supportedIndirectCommandsInputModes = VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT |
+																VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT;
+				dgcProps->supportedIndirectCommandsShaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+				dgcProps->supportedIndirectCommandsShaderStagesPipelineBinding = 0;
+				dgcProps->supportedIndirectCommandsShaderStagesShaderBinding = 0;
+				dgcProps->deviceGeneratedCommandsTransformFeedback = false;
+				dgcProps->deviceGeneratedCommandsMultiDrawIndirectCount = false;
 				break;
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT: {
@@ -3602,6 +3627,13 @@ void MVKPhysicalDevice::initExtensions() {
 		pWritableExtns->vk_EXT_buffer_device_address.enabled = false;
 	}
 
+	// Generated commands with buffer tokens run from indirect command buffers that a kernel encodes, whose commands
+	// can set only buffers, so the descriptors must be in argument buffers, and which need MSL 3.1 to set strides.
+	if (_metalFeatures.argumentBuffersTier < MTLArgumentBuffersTier2 || !_isUsingMetalArgumentBuffers ||
+		_metalFeatures.mslVersion < 030100) {
+		pWritableExtns->vk_EXT_device_generated_commands.enabled = false;
+	}
+
 	if (!_gpuCapabilities.isAppleGPU) {
 		pWritableExtns->vk_AMD_shader_image_load_store_lod.enabled = false;
 		pWritableExtns->vk_IMG_format_pvrtc.enabled = false;
@@ -4616,6 +4648,16 @@ void MVKDevice::destroyPrivateDataSlot(VkPrivateDataSlot privateDataSlot,
 	mvkPDS->destroy();
 }
 
+MVKIndirectCommandsLayout* MVKDevice::createIndirectCommandsLayout(const VkIndirectCommandsLayoutCreateInfoEXT* pCreateInfo,
+																	const VkAllocationCallbacks* pAllocator) {
+	return new MVKIndirectCommandsLayout(this, pCreateInfo);
+}
+
+void MVKDevice::destroyIndirectCommandsLayout(MVKIndirectCommandsLayout* layout,
+											   const VkAllocationCallbacks* pAllocator) {
+	if (layout) { layout->destroy(); }
+}
+
 #pragma mark Operations
 
 // If the underlying MTLBuffer is referenced in a shader only via its gpuAddress,
@@ -4648,6 +4690,66 @@ void MVKDevice::encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVK
 	lock_guard<mutex> lock(_rezLock);
 	for (auto& buff : _gpuAddressableBuffers) {
 		resources.add(buff->getMTLBuffer(), stage, true);
+	}
+}
+
+MVKBuffer* MVKDevice::getBufferAtAddress(VkDeviceAddress address, VkDeviceSize& offset, VkDeviceSize requiredSize) {
+	lock_guard<mutex> lock(_rezLock);
+	for (auto& buff : _gpuAddressableBuffers) {
+		VkDeviceAddress base = buff->getMTLBufferGPUAddress();
+		if (base && address >= base && address - base + requiredSize <= buff->getByteCount()) {
+			offset = address - base;
+			return buff;
+		}
+	}
+	return nullptr;
+}
+
+// Capacities are powers of two from 1024 commands, so a buffer fits later calls of similar size.
+// The pool keeps up to kMVKDGCFreeICBBytesMax of them.
+static constexpr uint64_t kMVKDGCFreeICBBytesMax = 128ull * 1024 * 1024;
+
+id<MTLIndirectCommandBuffer> MVKDevice::acquireDGCIndirectCommandBuffer(uint32_t maxCommandCount) {
+	NSUInteger capacity = 1024;
+	while (capacity < maxCommandCount) { capacity *= 2; }
+	{
+		lock_guard<mutex> lock(_dgcICBLock);
+		// The smallest free buffer that fits.
+		size_t best = _dgcFreeICBs.size();
+		for (size_t i = 0; i < _dgcFreeICBs.size(); i++) {
+			NSUInteger size = _dgcFreeICBs[i].size;
+			if (size >= capacity && (best == _dgcFreeICBs.size() || size < _dgcFreeICBs[best].size)) { best = i; }
+		}
+		if (best < _dgcFreeICBs.size()) {
+			id<MTLIndirectCommandBuffer> icb = _dgcFreeICBs[best];
+			_dgcFreeICBs.erase(_dgcFreeICBs.begin() + best);
+			_dgcFreeICBBytes -= icb.allocatedSize;
+			return icb;
+		}
+	}
+	@autoreleasepool {
+		MTLIndirectCommandBufferDescriptor* icbDesc = [[MTLIndirectCommandBufferDescriptor new] autorelease];
+		icbDesc.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+		icbDesc.inheritPipelineState = YES;
+		icbDesc.inheritBuffers = NO;
+		icbDesc.maxVertexBufferBindCount = kMVKMaxBufferCount;
+		icbDesc.maxFragmentBufferBindCount = kMVKMaxBufferCount;
+		icbDesc.supportDynamicAttributeStride = YES;	// For vertex buffers with dynamic strides.
+		return [_physicalDevice->_mtlDevice newIndirectCommandBufferWithDescriptor: icbDesc
+													  maxCommandCount: capacity
+															  options: MTLResourceStorageModePrivate];	// retained
+	}
+}
+
+void MVKDevice::releaseDGCIndirectCommandBuffer(id<MTLIndirectCommandBuffer> icb) {
+	if ( !icb ) { return; }
+	lock_guard<mutex> lock(_dgcICBLock);
+	NSUInteger bytes = icb.allocatedSize;
+	if (_dgcFreeICBBytes + bytes <= kMVKDGCFreeICBBytesMax) {
+		_dgcFreeICBs.push_back(icb);
+		_dgcFreeICBBytes += bytes;
+	} else {
+		[icb release];
 	}
 }
 
@@ -5607,9 +5709,49 @@ MVKDevice::~MVKDevice() {
 	if (!_capturePipeFileName.empty()) { unlink(_capturePipeFileName.c_str()); }
 
 	mvkDestroyContainerContents(_privateDataSlots);
+	for (auto icb : _dgcFreeICBs) { [icb release]; }
 
 	MVKLogInfo("Destroyed VkDevice on GPU %s with %d Vulkan extensions enabled.",
 			   getName(), _enabledExtensions.getEnabledCount());
+}
+
+
+#pragma mark -
+#pragma mark MVKIndirectCommandsLayout
+
+MVKIndirectCommandsLayout::MVKIndirectCommandsLayout(MVKDevice* device, const VkIndirectCommandsLayoutCreateInfoEXT* pCreateInfo)
+	: MVKVulkanAPIDeviceObject(device) {
+	_stride = pCreateInfo->indirectStride;
+	for (uint32_t i = 0; i < pCreateInfo->tokenCount; i++) {
+		const VkIndirectCommandsLayoutTokenEXT& token = pCreateInfo->pTokens[i];
+		switch (token.type) {
+			case VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT:
+			case VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT: {
+				const VkPushConstantRange& range = token.data.pPushConstant->updateRange;
+				bool isIndex = token.type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT;
+				uint32_t size = isIndex ? 4 : range.size;
+				_pushConstantTokens.push_back({ isIndex ? ~0u : token.offset, range.offset, size, 0 });
+				_pushConstantsSize = std::max(_pushConstantsSize, range.offset + size);
+				break;
+			}
+			case VK_INDIRECT_COMMANDS_TOKEN_TYPE_VERTEX_BUFFER_EXT:
+				_vertexBufferTokens.push_back({ token.offset, token.data.pVertexBuffer->vertexBindingUnit });
+				break;
+			case VK_INDIRECT_COMMANDS_TOKEN_TYPE_INDEX_BUFFER_EXT:
+				_indexBufferStreamOffset = token.offset;
+				_indexBufferDXGI = token.data.pIndexBuffer->mode == VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT;
+				break;
+			case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT:
+			case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT:
+			case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT:
+				_actionType = token.type;
+				_actionOffset = token.offset;
+				break;
+			default:
+				setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateIndirectCommandsLayoutEXT(): Token type %d is not supported.", token.type));
+				break;
+		}
+	}
 }
 
 

@@ -172,6 +172,14 @@ id<MTLComputePipelineState> MVKCommandEncodingPool::getConvertUint8IndicesMTLCom
 	MVK_ENC_REZ_ACCESS(_mtlConvertUint8IndicesComputePipelineState, newConvertUint8IndicesMTLComputePipelineState(_commandPool));
 }
 
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdExecuteGeneratedCommandsExpandMTLComputePipelineState() {
+	MVK_ENC_REZ_ACCESS(_mtlCmdExecuteGeneratedCommandsExpandComputePipelineState, newCmdExecuteGeneratedCommandsExpandMTLComputePipelineState(_commandPool));
+}
+
+id<MTLComputePipelineState> MVKCommandEncodingPool::getCmdExecuteGeneratedCommandsICBMTLComputePipelineState() {
+	MVK_ENC_REZ_ACCESS(_mtlCmdExecuteGeneratedCommandsICBComputePipelineState, newCmdExecuteGeneratedCommandsICBMTLComputePipelineState(_commandPool));
+}
+
 void MVKCommandEncodingPool::clear() {
 	lock_guard<mutex> lock(_lock);
 	destroyMetalResources();
@@ -272,4 +280,10 @@ void MVKCommandEncodingPool::destroyMetalResources() {
 
     [_mtlConvertUint8IndicesComputePipelineState release];
     _mtlConvertUint8IndicesComputePipelineState = nil;
+
+    [_mtlCmdExecuteGeneratedCommandsExpandComputePipelineState release];
+    _mtlCmdExecuteGeneratedCommandsExpandComputePipelineState = nil;
+
+    [_mtlCmdExecuteGeneratedCommandsICBComputePipelineState release];
+    _mtlCmdExecuteGeneratedCommandsICBComputePipelineState = nil;
 }
