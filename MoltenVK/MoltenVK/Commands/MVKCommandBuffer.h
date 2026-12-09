@@ -493,6 +493,9 @@ public:
 	/** The current Metal render encoder. */
 	id<MTLRenderCommandEncoder> _mtlRenderEncoder;
 
+	/** The attachment formats of the current Metal render pass. */
+	MVKRenderPassAttachmentFormats _mtlRenderPassFormats;
+
 	/** Tracks the state of command encoding. */
 	MVKCommandEncoderState _state;
 

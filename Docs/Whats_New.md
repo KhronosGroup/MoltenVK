@@ -20,6 +20,7 @@ Released TBD
 
 - Add support for the following extensions:
   - `VK_EXT_depth_clip_enable`
+  - `VK_EXT_dynamic_rendering_unused_attachments`
   - `VK_EXT_multi_draw`
   - `VK_EXT_nested_command_buffer`
   - `VK_EXT_ycbcr_2plane_444_formats`

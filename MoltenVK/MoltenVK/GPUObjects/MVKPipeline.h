@@ -237,6 +237,14 @@ struct MVKPipelineStageResourceInfo {
 };
 
 /** Represents an Vulkan graphics pipeline. */
+/** The pixel formats of the attachments of a Metal render pass, MTLPixelFormatInvalid where there is none. */
+struct MVKRenderPassAttachmentFormats {
+	MTLPixelFormat color[kMVKMaxColorAttachmentCount] = {};
+	MTLPixelFormat depth = MTLPixelFormatInvalid;
+	MTLPixelFormat stencil = MTLPixelFormatInvalid;
+	bool operator==(const MVKRenderPassAttachmentFormats& other) const { return memcmp(this, &other, sizeof(*this)) == 0; }
+};
+
 class MVKGraphicsPipeline : public MVKPipeline {
 
 public:
@@ -255,6 +263,21 @@ public:
 
 	/** Returns the MTLRenderPipelineState for the final stage of the pipeline */
 	id<MTLRenderPipelineState> getMainPipelineState() const { return _mtlPipelineState; }
+
+	/**
+	 * Returns the MTLRenderPipelineState to use in place of the main or a multiview state of the pipeline, for a render
+	 * pass with the attachment formats. With VK_EXT_dynamic_rendering_unused_attachments, the formats of a pipeline may
+	 * differ from those of the attachments it is used with, which Metal doesn't allow. A variant of the pipeline state
+	 * is then made with the render pass's formats, not writing the attachments the pipeline has no format for.
+	 */
+	id<MTLRenderPipelineState> getPipelineStateForAttachments(id<MTLRenderPipelineState> mtlPipelineState,
+															  const MVKRenderPassAttachmentFormats& formats);
+
+	/** Returns whether the pipeline has a format for the depth attachment. */
+	bool usesDepthAttachment() const { return _mtlPipelineDescriptors.empty() || _attachmentFormats.depth != MTLPixelFormatInvalid; }
+
+	/** Returns whether the pipeline has a format for the stencil attachment. */
+	bool usesStencilAttachment() const { return _mtlPipelineDescriptors.empty() || _attachmentFormats.stencil != MTLPixelFormatInvalid; }
 
 	/** Returns the MTLRenderPipelineState for the final stage of the pipeline */
 	id<MTLRenderPipelineState> getMultiviewPipelineState(uint32_t mv) const {
@@ -334,6 +357,7 @@ protected:
 	typedef MVKSmallVector<mvk::SPIRVShaderInterfaceVariable, 32> SPIRVShaderInputs;
 
     id<MTLRenderPipelineState> getOrCompilePipeline(MTLRenderPipelineDescriptor* plDesc, id<MTLRenderPipelineState>& plState);
+	void keepPipelineDescriptor(MTLRenderPipelineDescriptor* plDesc, id<MTLRenderPipelineState> plState);
     id<MTLComputePipelineState> getOrCompilePipeline(MTLComputePipelineDescriptor* plDesc, id<MTLComputePipelineState>& plState, const char* compilerType);
 	bool compileTessVertexStageState(MTLComputePipelineDescriptor* vtxPLDesc, MVKMTLFunction* pVtxFunctions, VkPipelineCreationFeedback* pVertexFB);
 	bool compileTessControlStageState(MTLComputePipelineDescriptor* tcPLDesc, VkPipelineCreationFeedback* pTessCtlFB);
@@ -384,6 +408,15 @@ protected:
 	MVKSmallVector<MVKShaderStage> _stagesUsingPhysicalStorageBufferAddressesCapability;
 	MVKSmallVector<uint32_t, kMVKDefaultAttachmentCount> _colorAttachmentLocations;
 	std::unordered_map<uint32_t, id<MTLRenderPipelineState>> _multiviewMTLPipelineStates;
+	struct AttachmentVariant {
+		id<MTLRenderPipelineState> mtlPipelineState;
+		MVKRenderPassAttachmentFormats formats;
+		id<MTLRenderPipelineState> variant;
+	};
+	MVKSmallVector<std::pair<id<MTLRenderPipelineState>, MTLRenderPipelineDescriptor*>, 1> _mtlPipelineDescriptors;
+	MVKSmallVector<AttachmentVariant, 1> _attachmentVariants;
+	std::mutex _attachmentVariantsLock;
+	MVKRenderPassAttachmentFormats _attachmentFormats;
 	MVKStaticBitSet<kMVKMaxBufferCount> _vkVertexBuffers;
 	MVKStaticBitSet<kMVKMaxBufferCount> _mtlVertexBuffers;
 	MVKPipelineStageResourceInfo _stageResources[kMVKShaderStageFragment + 1] = {};

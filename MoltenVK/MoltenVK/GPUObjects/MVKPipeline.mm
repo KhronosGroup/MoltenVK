@@ -1010,6 +1010,61 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 	return plState;
 }
 
+// With VK_EXT_dynamic_rendering_unused_attachments, keeps a copy of the descriptor of a pipeline state, and the
+// attachment formats, to make variants of the state for render passes with other attachment formats.
+void MVKGraphicsPipeline::keepPipelineDescriptor(MTLRenderPipelineDescriptor* plDesc, id<MTLRenderPipelineState> plState) {
+	if ( !plState || !getEnabledDynamicRenderingUnusedAttachmentsFeatures().dynamicRenderingUnusedAttachments ) { return; }
+
+	_mtlPipelineDescriptors.push_back({plState, [plDesc copy]});		// retained
+	for (uint32_t caIdx = 0; caIdx < kMVKMaxColorAttachmentCount; caIdx++) {
+		_attachmentFormats.color[caIdx] = plDesc.colorAttachments[caIdx].pixelFormat;
+	}
+	_attachmentFormats.depth = plDesc.depthAttachmentPixelFormat;
+	_attachmentFormats.stencil = plDesc.stencilAttachmentPixelFormat;
+}
+
+id<MTLRenderPipelineState> MVKGraphicsPipeline::getPipelineStateForAttachments(id<MTLRenderPipelineState> mtlPipelineState,
+																			   const MVKRenderPassAttachmentFormats& formats) {
+	if (_mtlPipelineDescriptors.empty() || formats == _attachmentFormats) { return mtlPipelineState; }
+
+	MTLRenderPipelineDescriptor* mtlPipelineDesc = nil;
+	for (auto& plDesc : _mtlPipelineDescriptors) {
+		if (plDesc.first == mtlPipelineState) { mtlPipelineDesc = plDesc.second; }
+	}
+	if ( !mtlPipelineDesc ) { return mtlPipelineState; }
+
+	lock_guard<mutex> lock(_attachmentVariantsLock);
+	for (auto& av : _attachmentVariants) {
+		if (av.mtlPipelineState == mtlPipelineState && av.formats == formats) {
+			return av.variant ? av.variant : mtlPipelineState;
+		}
+	}
+
+	// Take the render pass's formats. An attachment the pipeline has no format for is not written.
+	MVKPixelFormats* pixFmts = getPixelFormats();
+	MTLRenderPipelineDescriptor* plDesc = [[mtlPipelineDesc copy] autorelease];
+	for (uint32_t caIdx = 0; caIdx < kMVKMaxColorAttachmentCount; caIdx++) {
+		MTLRenderPipelineColorAttachmentDescriptor* colorDesc = plDesc.colorAttachments[caIdx];
+		MTLPixelFormat plFmt = colorDesc.pixelFormat;
+		MTLPixelFormat passFmt = formats.color[caIdx];
+		if (plFmt == passFmt) { continue; }
+
+		colorDesc.pixelFormat = passFmt;
+		if (plFmt == MTLPixelFormatInvalid) { colorDesc.writeMask = MTLColorWriteMaskNone; }
+		if (plFmt == MTLPixelFormatInvalid || !mvkIsAnyFlagEnabled(pixFmts->getCapabilities(passFmt), kMVKMTLFmtCapsBlend)) {
+			colorDesc.blendingEnabled = NO;
+		}
+	}
+	plDesc.depthAttachmentPixelFormat = formats.depth;
+	plDesc.stencilAttachmentPixelFormat = formats.stencil;
+
+	MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(this);
+	id<MTLRenderPipelineState> variant = plc->newMTLRenderPipelineState(plDesc);	// retained
+	plc->destroy();
+	_attachmentVariants.push_back({mtlPipelineState, formats, variant});
+	return variant ? variant : mtlPipelineState;
+}
+
 // Either returns an existing pipeline state or compiles a new one.
 id<MTLComputePipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLComputePipelineDescriptor* plDesc,
 																	  id<MTLComputePipelineState>& plState,
@@ -1119,6 +1174,7 @@ void MVKGraphicsPipeline::initMTLRenderPipelineState(const VkGraphicsPipelineCre
 				auto count = viewCounts.cbegin();
 				adjustVertexInputForMultiview(plDesc.vertexDescriptor, pCreateInfo->pVertexInputState, *count);
 				getOrCompilePipeline(plDesc, _mtlPipelineState);
+				keepPipelineDescriptor(plDesc, _mtlPipelineState);
 				if (viewCounts.size() > 1) {
 					_multiviewMTLPipelineStates[*count] = _mtlPipelineState;
 					uint32_t oldCount = *count++;
@@ -1126,11 +1182,13 @@ void MVKGraphicsPipeline::initMTLRenderPipelineState(const VkGraphicsPipelineCre
 						if (_multiviewMTLPipelineStates.count(*count)) { continue; }
 						adjustVertexInputForMultiview(plDesc.vertexDescriptor, pCreateInfo->pVertexInputState, *count, oldCount);
 						getOrCompilePipeline(plDesc, _multiviewMTLPipelineStates[*count]);
+						keepPipelineDescriptor(plDesc, _multiviewMTLPipelineStates[*count]);
 						oldCount = *count;
 					}
 				}
 			} else {
 				getOrCompilePipeline(plDesc, _mtlPipelineState);
+				keepPipelineDescriptor(plDesc, _mtlPipelineState);
 			}
 			[plDesc release];																				// temp release
 		} else {
@@ -1151,6 +1209,7 @@ void MVKGraphicsPipeline::initMTLRenderPipelineState(const VkGraphicsPipelineCre
 			if (compileTessVertexStageState(vtxPLDesc, vtxFunctions, pVertexFB)) {
 				if (compileTessControlStageState(tcPLDesc, pTessCtlFB)) {
 					getOrCompilePipeline(rastPLDesc, _mtlPipelineState);
+					keepPipelineDescriptor(rastPLDesc, _mtlPipelineState);
 				}
 			}
 		} else {
@@ -2328,6 +2387,8 @@ MVKGraphicsPipeline::~MVKGraphicsPipeline() {
 		[_mtlTessVertexStageIndex32State release];
 		[_mtlTessControlStageState release];
 		[_mtlPipelineState release];
+		for (auto& plDesc : _mtlPipelineDescriptors) { [plDesc.second release]; }
+		for (auto& av : _attachmentVariants) { [av.variant release]; }
 		if (_ownsVertexModule) delete _vertexModule;
 		if (_ownsTessCtlModule) delete _tessCtlModule;
 		if (_ownsTessEvalModule) delete _tessEvalModule;

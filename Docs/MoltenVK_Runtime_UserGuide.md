@@ -337,6 +337,7 @@ In addition to core *Vulkan* functionality, **MoltenVK**  also supports the foll
 - `VK_EXT_depth_clip_control`
 - `VK_EXT_depth_clip_enable`
 - `VK_EXT_descriptor_indexing`
+- `VK_EXT_dynamic_rendering_unused_attachments`
   - *Initial release limited to Metal Tier 1: 96/128 textures,
     16 samplers, except macOS 11.0 (Big Sur) or later, or on older versions of macOS using
     an Intel GPU, and if Metal argument buffers enabled in config.*

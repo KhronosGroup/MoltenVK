@@ -1318,7 +1318,8 @@ void MVKMetalGraphicsCommandEncoderState::bindState(
 		_stateReady.addAll(FlagsDepthStencil);
 		MVKRenderSubpass* subpass = mvkEncoder.getSubpass();
 		MVKMTLDepthStencilDescriptorData desc;
-		if (subpass->isStencilAttachmentUsed() && PICK_STATE(StencilTestEnable)->depthStencil.stencilTestEnabled) {
+		// A pipeline with no format for an attachment doesn't use it (VK_EXT_dynamic_rendering_unused_attachments).
+		if (subpass->isStencilAttachmentUsed() && vk._pipeline->usesStencilAttachment() && PICK_STATE(StencilTestEnable)->depthStencil.stencilTestEnabled) {
 			const MVKMTLDepthStencilDescriptorData& op = PICK_STATE(StencilOp)->depthStencil;
 			desc.backFaceStencilData.op = op.backFaceStencilData.op;
 			desc.frontFaceStencilData.op = op.frontFaceStencilData.op;
@@ -1329,7 +1330,7 @@ void MVKMetalGraphicsCommandEncoderState::bindState(
 			desc.backFaceStencilData.writeMask = write.backFaceStencilData.writeMask;
 			desc.frontFaceStencilData.writeMask = write.frontFaceStencilData.writeMask;
 		}
-		if (subpass->isDepthAttachmentUsed() && PICK_STATE(DepthTestEnable)->enable.has(MVKRenderStateEnableFlag::DepthTest)) {
+		if (subpass->isDepthAttachmentUsed() && vk._pipeline->usesDepthAttachment() && PICK_STATE(DepthTestEnable)->enable.has(MVKRenderStateEnableFlag::DepthTest)) {
 			desc.depthWriteEnabled = PICK_STATE(DepthWriteEnable)->depthStencil.depthWriteEnabled;
 			desc.depthCompareFunction = PICK_STATE(DepthCompareOp)->depthStencil.depthCompareFunction;
 		}
@@ -1459,6 +1460,7 @@ void MVKMetalGraphicsCommandEncoderState::prepareDraw(
 		} else {
 			mtlPipeline = pipeline->getMainPipelineState();
 		}
+		mtlPipeline = pipeline->getPipelineStateForAttachments(mtlPipeline, mvkEncoder._mtlRenderPassFormats);
 		if (mtlPipeline != _pipeline) {
 			_pipeline = mtlPipeline;
 			[encoder setRenderPipelineState:mtlPipeline];
