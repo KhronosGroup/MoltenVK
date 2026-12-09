@@ -455,6 +455,14 @@ public:
 	/** Insert a new execution barrier */
 	void setBarrier(uint64_t sourceStageMask, uint64_t destStageMask);
 
+	/**
+	 * If the current Metal encoder is a serial compute encoder of dispatches, and the barrier waits for the compute
+	 * stage only, keeps the barrier in that encoder, and returns true: each dispatch in it already runs after the
+	 * previous one and sees its writes. Only dispatches are then added to that encoder. The barrier is set for the
+	 * encoders that follow when it ends.
+	 */
+	bool deferBarrierInComputeEncoder(uint64_t sourceStageMask, uint64_t destStageMask);
+
 	/** Encode waits for a specific stage in given encoder. */
 	void barrierWait(MVKBarrierStage stage, id<MTLRenderCommandEncoder> mtlEncoder, MTLRenderStages beforeStages);
 	void barrierWait(MVKBarrierStage stage, id<MTLBlitCommandEncoder> mtlEncoder);
@@ -552,6 +560,8 @@ protected:
     uint32_t _flushCount;
 	MVKCommandUse _mtlComputeEncoderUse;
 	uint32_t _mtlComputeEncoderStages;
+	uint64_t _deferredBarrierSourceStages;
+	uint64_t _deferredBarrierDestStages;
 	MVKCommandUse _mtlBlitEncoderUse;
 	bool _isRenderingEntireAttachment;
 	bool _hasMTLRenderEncoderVisibilityResultBuffer;
