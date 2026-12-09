@@ -4371,6 +4371,57 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkExportMetalObjectsEXT(
 
 
 #pragma mark -
+#pragma mark VK_EXT_present_timing extension
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkSetSwapchainPresentTimingQueueSizeEXT(
+	VkDevice                                    device,
+	VkSwapchainKHR                              swapchain,
+	uint32_t                                    size) {
+
+	MVKTraceVulkanCallStart();
+	VkResult rslt = ((MVKSwapchain*)swapchain)->setPresentTimingQueueSize(size);
+	MVKTraceVulkanCallEnd();
+	return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetSwapchainTimingPropertiesEXT(
+	VkDevice                                    device,
+	VkSwapchainKHR                              swapchain,
+	VkSwapchainTimingPropertiesEXT*             pSwapchainTimingProperties,
+	uint64_t*                                   pSwapchainTimingPropertiesCounter) {
+
+	MVKTraceVulkanCallStart();
+	VkResult rslt = ((MVKSwapchain*)swapchain)->getTimingProperties(pSwapchainTimingProperties, pSwapchainTimingPropertiesCounter);
+	MVKTraceVulkanCallEnd();
+	return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetSwapchainTimeDomainPropertiesEXT(
+	VkDevice                                    device,
+	VkSwapchainKHR                              swapchain,
+	VkSwapchainTimeDomainPropertiesEXT*         pSwapchainTimeDomainProperties,
+	uint64_t*                                   pTimeDomainsCounter) {
+
+	MVKTraceVulkanCallStart();
+	VkResult rslt = ((MVKSwapchain*)swapchain)->getTimeDomainProperties(pSwapchainTimeDomainProperties, pTimeDomainsCounter);
+	MVKTraceVulkanCallEnd();
+	return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetPastPresentationTimingEXT(
+	VkDevice                                    device,
+	const VkPastPresentationTimingInfoEXT*      pPastPresentationTimingInfo,
+	VkPastPresentationTimingPropertiesEXT*      pPastPresentationTimingProperties) {
+
+	MVKTraceVulkanCallStart();
+	auto* mvkSC = (MVKSwapchain*)pPastPresentationTimingInfo->swapchain;
+	VkResult rslt = mvkSC->getPastPresentationTiming(pPastPresentationTimingInfo, pPastPresentationTimingProperties);
+	MVKTraceVulkanCallEnd();
+	return rslt;
+}
+
+
+#pragma mark -
 #pragma mark VK_EXT_private_data extension
 
 MVK_PUBLIC_VULKAN_CORE_ALIAS(vkCreatePrivateDataSlot, EXT);

@@ -727,6 +727,11 @@ VkResult MVKQueuePresentSurfaceSubmission::execute() {
 	addPerformanceInterval(getPerformanceStats().queue.waitPresentSwapchains, _creationTime);
 
 	for (int i = 0; i < _presentInfo.size(); i++ ) {
+		// A present rejected because the swapchain's present timing results queue is full only releases the image.
+		if (_presentInfo[i].presentTimingQueueFull) {
+			_presentInfo[i].presentableImage->makeAvailable();
+			continue;
+		}
 		setConfigurationResult(_presentInfo[i].presentableImage->presentCAMetalDrawable(mtlCmdBuff, _presentInfo[i]));
 	}
 
@@ -766,11 +771,24 @@ void MVKQueuePresentSurfaceSubmission::finish() {
 	this->destroy();
 }
 
+// When presenting to several swapchains, the result is the most severe of their results.
+static uint32_t mvkPresentResultSeverity(VkResult rslt) {
+	switch (rslt) {
+		case VK_SUCCESS:								return 0;
+		case VK_SUBOPTIMAL_KHR:							return 1;
+		case VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT:	return 2;
+		case VK_ERROR_OUT_OF_DATE_KHR:					return 3;
+		case VK_ERROR_SURFACE_LOST_KHR:					return 4;
+		default:										return 5;
+	}
+}
+
 MVKQueuePresentSurfaceSubmission::MVKQueuePresentSurfaceSubmission(MVKQueue* queue,
 																   const VkPresentInfoKHR* pPresentInfo)
 	: MVKQueueSubmission(queue, pPresentInfo->waitSemaphoreCount, pPresentInfo->pWaitSemaphores, nullptr) {
 
 	const VkPresentTimesInfoGOOGLE* pPresentTimesInfo = nullptr;
+	const VkPresentTimingsInfoEXT* pPresentTimingsInfo = nullptr;
 	const VkSwapchainPresentFenceInfoKHR* pPresentFenceInfo = nullptr;
 	const VkSwapchainPresentModeInfoKHR* pPresentModeInfo = nullptr;
 	const VkPresentRegionsKHR* pPresentRegions = nullptr;
@@ -795,6 +813,9 @@ MVKQueuePresentSurfaceSubmission::MVKQueuePresentSurfaceSubmission(MVKQueue* que
 				break;
 			case VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE:
 				pPresentTimesInfo = (const VkPresentTimesInfoGOOGLE*) next;
+				break;
+			case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT:
+				pPresentTimingsInfo = (const VkPresentTimingsInfoEXT*) next;
 				break;
 			default:
 				break;
@@ -830,6 +851,7 @@ MVKQueuePresentSurfaceSubmission::MVKQueuePresentSurfaceSubmission(MVKQueue* que
 	}
 
 	VkResult* pSCRslts = pPresentInfo->pResults;
+	VkResult rslt = VK_SUCCESS;
 	_presentInfo.reserve(scCnt);
 	for (uint32_t scIdx = 0; scIdx < scCnt; scIdx++) {
 		MVKSwapchain* mvkSC = (MVKSwapchain*)pPresentInfo->pSwapchains[scIdx];
@@ -843,11 +865,24 @@ MVKQueuePresentSurfaceSubmission::MVKQueuePresentSurfaceSubmission(MVKQueue* que
 			presentInfo.presentIDGoogle = pPresentTimes[scIdx].presentID;
 			presentInfo.desiredPresentTime = pPresentTimes[scIdx].desiredPresentTime;
 		}
+		if (pPresentTimingsInfo && scIdx < pPresentTimingsInfo->swapchainCount && pPresentTimingsInfo->pTimingInfos) {
+			const auto& timing = pPresentTimingsInfo->pTimingInfos[scIdx];
+			if (mvkIsAnyFlagEnabled(timing.flags, VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT)) {
+				presentInfo.minimumPresentDuration = timing.targetTime;
+			}
+			// Reserved now, in the app's thread, so the present can fail if the results queue is full.
+			if (timing.presentStageQueries) {
+				presentInfo.presentTimingToken = mvkSC->reservePresentTiming(timing, presentInfo.presentId);
+				presentInfo.presentTimingQueueFull = !presentInfo.presentTimingToken;
+			}
+		}
 		mvkSC->setLayerNeedsDisplay(pRegions ? &pRegions[scIdx] : nullptr);
 		_presentInfo.push_back(presentInfo);
 		VkResult scRslt = mvkSC->getSurfaceStatus();
+		if (presentInfo.presentTimingQueueFull && scRslt >= 0) { scRslt = VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT; }
 		if (pSCRslts) { pSCRslts[scIdx] = scRslt; }
-		setConfigurationResult(scRslt);
+		if (mvkPresentResultSeverity(scRslt) > mvkPresentResultSeverity(rslt)) { rslt = scRslt; }
 	}
+	setConfigurationResult(rslt);
 }
 

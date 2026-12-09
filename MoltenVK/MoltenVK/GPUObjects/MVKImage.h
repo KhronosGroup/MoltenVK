@@ -455,6 +455,9 @@ typedef struct  {
 	uint64_t presentId;				// VK_KHR_present_id presentId
 	uint64_t desiredPresentTime;	// VK_GOOGLE_display_timing desired presentation time in nanoseconds
 	uint32_t presentIDGoogle;	// VK_GOOGLE_display_timing presentID
+	uint64_t minimumPresentDuration;	// VK_EXT_present_timing relative target, in nanoseconds
+	uint64_t presentTimingToken;	// VK_EXT_present_timing results slot in the swapchain, or zero
+	bool presentTimingQueueFull;	// VK_EXT_present_timing results queue full: the image is not presented
 	VkPresentModeKHR presentMode;	// VK_EXT_swapchain_maintenance1 present mode specialization
 } MVKImagePresentInfo;
 
@@ -497,6 +500,7 @@ public:
 
 protected:
 	friend MVKSwapchain;
+	friend class MVKQueuePresentSurfaceSubmission;
 
 	id<CAMetalDrawable> getCAMetalDrawable();
 	void addPresentedHandler(id<CAMetalDrawable> mtlDrawable, MVKImagePresentInfo presentInfo, MVKSwapchainSignaler signaler);
@@ -505,6 +509,8 @@ protected:
 	void makeAvailable();
 	VkResult acquireAndSignalWhenAvailable(MVKSemaphore* semaphore, MVKFence* fence);
 	MVKSwapchainSignaler getPresentationSignaler();
+	void notePresentedTime(uint64_t presentedNS);
+	void setPresentStageTime(uint64_t token, VkPresentStageFlagsEXT stage, uint64_t timeNS);
 
 	id<CAMetalDrawable> _mtlDrawable = nil;
 	id<MTLTexture> _mtlTextureHeadless = nil;
