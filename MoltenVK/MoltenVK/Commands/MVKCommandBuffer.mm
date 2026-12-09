@@ -839,6 +839,14 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse) {
 		[mtlRPDesc setSamplePositions: sampPosns.data() count: sampPosns.size()];
 	}
 
+	// Pipelines are bound in variants for the attachment formats (MVKGraphicsPipeline::getPipelineStateForAttachments()).
+	for (uint32_t caIdx = 0; caIdx < kMVKMaxColorAttachmentCount; caIdx++) {
+		id<MTLTexture> mtlTex = mtlRPDesc.colorAttachments[caIdx].texture;
+		_mtlRenderPassFormats.color[caIdx] = mtlTex ? mtlTex.pixelFormat : MTLPixelFormatInvalid;
+	}
+	_mtlRenderPassFormats.depth = mtlRPDesc.depthAttachment.texture ? mtlRPDesc.depthAttachment.texture.pixelFormat : MTLPixelFormatInvalid;
+	_mtlRenderPassFormats.stencil = mtlRPDesc.stencilAttachment.texture ? mtlRPDesc.stencilAttachment.texture.pixelFormat : MTLPixelFormatInvalid;
+
     _mtlRenderEncoder = [_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
 	retainIfImmediatelyEncoding(_mtlRenderEncoder);
 	_cmdBuffer->setMetalObjectLabel(_mtlRenderEncoder, getMTLRenderCommandEncoderName(cmdUse));
