@@ -74,6 +74,17 @@ class MVKPrivateDataSlot;
 struct MVKUseResourceHelper;
 enum class MVKResourceUsageStages : uint8_t;
 
+/** A region of a mip and layer of a texture to fill with zeros by a copy from a zeroed buffer. */
+typedef struct {
+	uint32_t level;
+	uint32_t slice;
+	MTLOrigin origin;
+	MTLSize size;
+	NSUInteger bytesPerRow;
+	NSUInteger bytesPerImage;
+	uint32_t blockHeight;		// texels in a row of blocks, so a fill splits into bands of whole block rows
+} MVKTextureZeroFill;
+
 
 /** The buffer index to use for vertex content. */
 static constexpr uint32_t kMVKVertexContentBufferIndex = 0;
@@ -426,6 +437,23 @@ public:
 	/** Returns whether argument buffers are in use. */
 	bool isUsingMetalArgumentBuffers() const { return _isUsingMetalArgumentBuffers; }
 
+	/**
+	 * Returns whether sparse buffers and images are supported: Metal placement sparse resources
+	 * (64 KiB pages), mapped through MTL4CommandQueue (macOS 26, Apple GPUs).
+	 */
+	bool supportsSparseResources() const { return _supportsSparseResources; }
+
+	/** The Vulkan sparse block size: one Metal 64 KiB sparse page. */
+	static constexpr VkDeviceSize kSparseBlockSize = 64 * 1024;
+
+	/** Returns the sparse block shape of a format and image type, in texels, or zero if sparse images of it are not supported. */
+	VkExtent3D getSparseImageGranularity(VkFormat format, VkImageType type);
+
+	/** Populates the sparse image format properties (vkGetPhysicalDeviceSparseImageFormatProperties). */
+	void getSparseImageFormatProperties(VkFormat format, VkImageType type, VkSampleCountFlagBits samples,
+										VkImageUsageFlags usage, VkImageTiling tiling,
+										uint32_t* pPropertyCount, VkSparseImageFormatProperties* pProperties);
+
 	/** Returns whether or not vertex instancing can be used to implement multiview. */
 	bool canUseInstancingForMultiview() { return _metalFeatures.layeredRendering; }
 
@@ -475,6 +503,7 @@ protected:
 	void initProperties();
 	void initLimits();
 	void initGPUInfoProperties();
+	void initSparseResources();
 	bool isAMDRDNAGPU();
 	void initMemoryProperties();
 	void initVkSemaphoreStyle();
@@ -529,6 +558,7 @@ protected:
 	MVKPhysicalDeviceArgumentBufferSizes _argumentBufferSizes;
 	bool _hasUnifiedMemory = true;
 	bool _isUsingMetalArgumentBuffers = true;
+	bool _supportsSparseResources = false;
 };
 
 
@@ -944,6 +974,25 @@ public:
 	id<MTLBuffer> getDummyBlitMTLBuffer();
 
 	/**
+	 * Whether Metal keeps what is copied into every mip of the tail of a placement sparse texture of this one's shape
+	 * (format, type, size, mips and usage): a test on the GPU, run once for each shape, that maps a texture's tail to a
+	 * heap of its own, fills each tail mip with a copy and reads it back. True where it can't be run.
+	 */
+	bool sparseTailHolds(id<MTLTexture> texture);
+
+	/**
+	 * Returns a new shared MTLBuffer of zeros, retained: long enough for the largest fill up to 4 MB, and for one row
+	 * of blocks of each. encodeZeroFills copies a larger fill in bands.
+	 */
+	id<MTLBuffer> newZeroMTLBuffer(MVKArrayRef<const MVKTextureZeroFill> fills);
+
+	/** Encodes copies of zeros into the regions of the texture. */
+	void encodeZeroFills(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture, MVKArrayRef<const MVKTextureZeroFill> fills, id<MTLBuffer> zeros);
+
+	/** Fills the regions of a texture no command buffer uses yet with zeros, and waits for it. */
+	void zeroTexture(id<MTLTexture> texture, MVKArrayRef<const MVKTextureZeroFill> fills);
+
+	/**
 	 * Returns whether MTLCommandBuffers can be prefilled.
 	 *
 	 * This depends both on whether the app config has requested prefilling, and whether doing so will
@@ -1111,6 +1160,10 @@ protected:
 	std::string _capturePipeFileName;
 	id<MTLSamplerState> _defaultMTLSamplerState = nil;
 	id<MTLBuffer> _dummyBlitMTLBuffer = nil;
+	id<MTLCommandQueue> _zeroFillMTLQueue = nil;	// retained; zeroTexture's, made on first use
+	std::mutex _zeroFillMTLQueueLock;
+	std::mutex _sparseTailLock;
+	std::unordered_map<std::string, bool> _sparseTailHolds;
 #if MVK_XCODE_16
 	id<MTLResidencySet> _residencySet = nil;
 #endif

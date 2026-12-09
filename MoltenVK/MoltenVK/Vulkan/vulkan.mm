@@ -624,12 +624,8 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkGetImageSparseMemoryRequirements(
     VkSparseImageMemoryRequirements*            pSparseMemoryRequirements) {
 
 	MVKTraceVulkanCallStart();
-
-	// Metal does not support sparse images.
-	// Vulkan spec: "If the image was not created with VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT then
-	// pSparseMemoryRequirementCount will be set to zero and pSparseMemoryRequirements will not be written to.".
-
-	*pNumRequirements = 0;
+	MVKImage* mvkImg = (MVKImage*)image;
+	mvkImg->getSparseMemoryRequirements(pNumRequirements, pSparseMemoryRequirements);
 	MVKTraceVulkanCallEnd();
 }
 
@@ -644,12 +640,8 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkGetPhysicalDeviceSparseImageFormatProperties(
 	VkSparseImageFormatProperties*              pProperties) {
 
 	MVKTraceVulkanCallStart();
-
-	// Metal does not support sparse images.
-	// Vulkan spec: "If VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT is not supported for the given arguments,
-	// pPropertyCount will be set to zero upon return, and no data will be written to pProperties.".
-
-	*pPropertyCount = 0;
+	MVKPhysicalDevice* mvkPD = MVKPhysicalDevice::getMVKPhysicalDevice(physicalDevice);
+	mvkPD->getSparseImageFormatProperties(format, type, samples, usage, tiling, pPropertyCount, pProperties);
 	MVKTraceVulkanCallEnd();
 }
 
@@ -661,7 +653,7 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkQueueBindSparse(
 
 	MVKTraceVulkanCallStart();
 	MVKQueue* mvkQ = MVKQueue::getMVKQueue(queue);
-	VkResult rslt = mvkQ->reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkQueueBindSparse(): Sparse binding is not supported.");
+	VkResult rslt = mvkQ->bindSparse(bindInfoCount, pBindInfo, fence);
 	MVKTraceVulkanCallEnd();
 	return rslt;
 }
@@ -2118,12 +2110,15 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkGetPhysicalDeviceSparseImageFormatProperties2(
     VkSparseImageFormatProperties2*               pProperties) {
 
 	MVKTraceVulkanCallStart();
-
-	// Metal does not support sparse images.
-	// Vulkan spec: "If VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT is not supported for the given arguments,
-	// pPropertyCount will be set to zero upon return, and no data will be written to pProperties.".
-
-    *pPropertyCount = 0;
+	MVKPhysicalDevice* mvkPD = MVKPhysicalDevice::getMVKPhysicalDevice(physicalDevice);
+	uint32_t count = pProperties ? std::min(*pPropertyCount, 1u) : 0;
+	VkSparseImageFormatProperties props = {};
+	mvkPD->getSparseImageFormatProperties(pFormatInfo->format, pFormatInfo->type, pFormatInfo->samples, pFormatInfo->usage,
+										  pFormatInfo->tiling, pProperties ? &count : pPropertyCount, pProperties ? &props : nullptr);
+	if (pProperties) {
+		*pPropertyCount = count;
+		if (count) { pProperties[0].properties = props; }
+	}
 	MVKTraceVulkanCallEnd();
 }
 
@@ -2232,12 +2227,15 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkGetImageSparseMemoryRequirements2(
     VkSparseImageMemoryRequirements2*               pSparseMemoryRequirements) {
 
 	MVKTraceVulkanCallStart();
-
-	// Metal does not support sparse images.
-	// Vulkan spec: "If the image was not created with VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT then
-	// pSparseMemoryRequirementCount will be set to zero and pSparseMemoryRequirements will not be written to.".
-
-    *pSparseMemoryRequirementCount = 0;
+	MVKImage* mvkImg = (MVKImage*)pInfo->image;
+	uint32_t count = pSparseMemoryRequirements ? std::min(*pSparseMemoryRequirementCount, 1u) : 0;
+	VkSparseImageMemoryRequirements reqs = {};
+	mvkImg->getSparseMemoryRequirements(pSparseMemoryRequirements ? &count : pSparseMemoryRequirementCount,
+										pSparseMemoryRequirements ? &reqs : nullptr);
+	if (pSparseMemoryRequirements) {
+		*pSparseMemoryRequirementCount = count;
+		if (count) { pSparseMemoryRequirements[0].memoryRequirements = reqs; }
+	}
 	MVKTraceVulkanCallEnd();
 }
 
@@ -2859,8 +2857,16 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkGetDeviceImageSparseMemoryRequirements(
 	VkSparseImageMemoryRequirements2*           pSparseMemoryRequirements) {
 	
 	MVKTraceVulkanCallStart();
-	// Sparse images are not currently supported
-	*pSparseMemoryRequirementCount = 0;
+	auto* mvkDev = MVKDevice::getMVKDevice(device);
+	MVKImage mvkImg(mvkDev, pInfo->pCreateInfo);
+	uint32_t count = pSparseMemoryRequirements ? std::min(*pSparseMemoryRequirementCount, 1u) : 0;
+	VkSparseImageMemoryRequirements reqs = {};
+	mvkImg.getSparseMemoryRequirements(pSparseMemoryRequirements ? &count : pSparseMemoryRequirementCount,
+									   pSparseMemoryRequirements ? &reqs : nullptr);
+	if (pSparseMemoryRequirements) {
+		*pSparseMemoryRequirementCount = count;
+		if (count) { pSparseMemoryRequirements[0].memoryRequirements = reqs; }
+	}
 	MVKTraceVulkanCallEnd();
 }
 

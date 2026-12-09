@@ -115,6 +115,7 @@ template <size_t N>
 void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 	
 	auto& mtlFeats = cmdEncoder->getMetalFeatures();
+	cmdEncoder->flushSparseAliases();
 
 #if MVK_MACOS
 	// Calls below invoke MTLBlitCommandEncoder so must apply this first.

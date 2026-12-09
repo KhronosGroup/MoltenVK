@@ -122,6 +122,9 @@ public:
 	/** Returns the Metal heap underlying this memory allocation. */
 	id<MTLHeap> getMTLHeap() { return _mtlHeap; }
 
+	/** Returns the MTLHeap that sparse resource blocks are mapped onto, creating it if needed, or nil if this memory cannot back them. */
+	id<MTLHeap> getSparseBindingMTLHeap() { ensureMTLHeap(); return _isSparseBindingHeap ? _mtlHeap : nil; }
+
 	/** Returns the Metal storage mode used by this memory allocation. */
 	MTLStorageMode getMTLStorageMode() { return _mtlStorageMode; }
 
@@ -184,6 +187,7 @@ protected:
 	MTLStorageMode _mtlStorageMode;
 	MTLCPUCacheMode _mtlCPUCacheMode;
 	bool _isDedicated = false;
+	bool _isSparseBindingHeap = false;	// _mtlHeap can back sparse resource blocks
 	bool _isHostMemImported = false;
 	VkExternalMemoryHandleTypeFlags _externalMemoryHandleType = 0u;
 };

@@ -78,6 +78,10 @@ id<MTLTexture> MVKImagePlane::getMTLTexture() {
         }
 
         id<MTLTexture> tex;
+        if (_image->_isSparse) {
+            // A placement sparse texture, mapped onto memory heaps by vkQueueBindSparse().
+            tex = [_image->getMTLDevice() newTextureWithDescriptor: mtlTexDesc];
+        } else
         // Use imported texture if we are binding to a VkDeviceMemory that was created with an import operation
         if (dvcMem && (dvcMem->_externalMemoryHandleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) && dvcMem->_mtlTexture) {
             tex = [dvcMem->_mtlTexture retain];		// retained
@@ -180,6 +184,25 @@ MTLTextureDescriptor* MVKImagePlane::newMTLTextureDescriptor() {
     // For 2D views of 3D and block texel views, we alias the underlying memory.
     // Ensure that it remains consistent by disabling GPU layout optimization.
     mtlTexDesc.allowGPUOptimizedContents = !_image->_is2DViewOn3DImageCompatible && !_image->_isBlockTexelViewCompatible;
+#if MVK_XCODE_26 && MVK_MACOS
+	if (_image->_isSparse) {
+		if ( !_image->_sparseDense ) { mtlTexDesc.placementSparsePageSize = MTLSparsePageSize64; }
+		mtlTexDesc.storageMode = MTLStorageModePrivate;
+	}
+	if (_image->_isSparse && !_image->_sparseOpaqueDense) {
+		// Shader write usage selects Metal's sparse texture tier 1, which writes reliably
+		// (writes to tier 2 placement sparse textures fault on Apple9 GPUs). Not for block-compressed
+		// formats, which shaders never write: their tier 1 tiles aren't the rectangles that
+		// sparseTileSizeWithTextureType reports (a BC1 tile of a 2048x1024 texture holds scattered blocks
+		// from x 0-511, y 0-639), so tiles mapped by that shape take other tiles' texels or none.
+		// Tier 2 tiles match it.
+		if (_image->getPixelFormats()->getFormatType(_mtlPixFmt) == kMVKFormatCompressed) {
+			mtlTexDesc.usage &= ~MTLTextureUsageShaderWrite;
+		} else {
+			mtlTexDesc.usage |= MTLTextureUsageShaderWrite;
+		}
+	}
+#endif
 
     return mtlTexDesc;
 }
@@ -940,6 +963,21 @@ VkResult MVKImage::getMemoryRequirements(VkMemoryRequirements* pMemoryRequiremen
 	MVKPhysicalDevice* mvkPD = getPhysicalDevice();
 	VkImageUsageFlags combinedUsage = getCombinedUsage();
 
+	if (_isSparse) {
+		// Bound in sparse blocks from private (heap-backed) memory.
+		VkDeviceSize block = MVKPhysicalDevice::kSparseBlockSize;
+		if (_sparseOpaqueDense) {
+			MTLSizeAndAlign sizeAndAlign = [getMTLDevice() heapTextureSizeAndAlignWithDescriptor: [_planes[0]->newMTLTextureDescriptor() autorelease]];
+			pMemoryRequirements->size = mvkAlignByteCount(std::max<VkDeviceSize>(sizeAndAlign.size, 1), block);
+		} else {
+			pMemoryRequirements->size = (VkDeviceSize)_sparseLayerBlocks * _arrayLayers * block;
+		}
+		pMemoryRequirements->alignment = block;
+		pMemoryRequirements->memoryTypeBits = mvkPD->getPrivateMemoryTypes();
+		mvkDisableFlags(pMemoryRequirements->memoryTypeBits, mvkPD->getLazilyAllocatedMemoryTypes());
+		return VK_SUCCESS;
+	}
+
     pMemoryRequirements->memoryTypeBits = (_isDepthStencilAttachment)
                                           ? mvkPD->getPrivateMemoryTypes()
                                           : mvkPD->getAllMemoryTypes();
@@ -987,7 +1025,275 @@ VkResult MVKImage::getMemoryRequirements(VkMemoryRequirements2 *pMemoryRequireme
 }
 
 VkResult MVKImage::bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOffset, uint8_t planeIndex) {
+	if (_isSparse) { return reportError(VK_ERROR_VALIDATION_FAILED_EXT, "vkBindImageMemory(): Sparse images are bound with vkQueueBindSparse()."); }
     return getMemoryBinding(planeIndex)->bindDeviceMemory(mvkMem, memOffset);
+}
+
+#pragma mark Sparse resources
+
+// Creates the placement sparse texture and lays out the image's sparse blocks.
+void MVKImage::initSparse(const VkImageCreateInfo* pCreateInfo) {
+	MVKPhysicalDevice* mvkPD = getPhysicalDevice();
+	_isSparseResidency = mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
+	_sparseGranularity = mvkPD->getSparseImageGranularity(pCreateInfo->format, pCreateInfo->imageType);
+	bool isPlacementSparse = _sparseGranularity.width && _samples == VK_SAMPLE_COUNT_1_BIT;
+	if ( !mvkPD->supportsSparseResources() || (_isSparseResidency && !isPlacementSparse) || _planes.size() != 1 ||
+		_isLinear || _isLinearForAtomics ) {
+		setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateImage(): Sparse images of format %s and this configuration are not supported.", getPixelFormats()->getName(pCreateInfo->format)));
+		return;
+	}
+	_isSparse = true;
+
+	// An image bound only as a whole (opaque binds) that can't be a placement sparse texture is an ordinary one.
+	// Its memory requirements are those of the texture, in whole blocks, and binds change nothing in Metal.
+	if ( !isPlacementSparse ) {
+		_sparseOpaqueDense = true;
+		_sparseDense = true;
+		_sparseGranularity = { 0, 0, 0 };
+		return;
+	}
+
+	id<MTLTexture> tex = getMTLTexture(0);
+	if ( !tex ) {
+		setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateImage(): Could not create a sparse texture."));
+		return;
+	}
+	_sparseMipTailFirstLod = std::min((uint32_t)tex.firstMipmapInTail, _mipLevels);
+	_sparseMipTailBlocks = _sparseMipTailFirstLod < _mipLevels
+		? (uint32_t)mvkCeilingDivide(std::max(tex.tailSizeInBytes, (NSUInteger)1), (NSUInteger)MVKPhysicalDevice::kSparseBlockSize) : 0;
+	_sparseMipFirstBlock.clear();
+	uint32_t blocks = 0;
+	for (uint32_t mipLvl = 0; mipLvl < _sparseMipTailFirstLod; mipLvl++) {
+		_sparseMipFirstBlock.push_back(blocks);
+		VkExtent3D count = getSparseMipBlockCounts(mipLvl);
+		blocks += count.width * count.height * count.depth;
+	}
+	_sparseMipFirstBlock.push_back(blocks);	// The tail
+	_sparseLayerBlocks = blocks + _sparseMipTailBlocks;
+
+	// Metal (placement sparse tier 2) keeps nothing in some mips of the tail of some block-compressed textures whose
+	// height is not a power of two: mips 6 and 7 of 2048x1080 BC6H or 1920x1080 BC7 read zeros whatever is copied in,
+	// and likewise in some 3D tails. An image of a shape whose tail doesn't hold is an ordinary
+	// texture: its layout and requirements stay the sparse texture's, and binds change nothing in Metal.
+	if (_sparseMipTailFirstLod < _mipLevels && !getDevice()->sparseTailHolds(tex)) {
+		_sparseDense = true;
+		_planes[0]->releaseMTLTexture();
+		id<MTLTexture> dense = getMTLTexture(0);
+		if ( !dense ) {
+			setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateImage(): Could not create a texture for a sparse image."));
+			return;
+		}
+		// A sparse image's unbound blocks read zeros (residencyNonResidentStrict): so do all of it until it's bound.
+		MVKSmallVector<MVKTextureZeroFill, 8> fills;
+		for (uint32_t layer = 0; layer < _arrayLayers; layer++) {
+			for (uint32_t level = 0; level < _mipLevels; level++) {
+				VkExtent3D extent = getSparseMipBlockCounts(level);
+				MVKSparseTextureMapping whole = {};
+				whole.slice = layer;
+				whole.level = level;
+				whole.region = MTLRegionMake3D(0, 0, 0, extent.width, extent.height, extent.depth);
+				if (level >= _sparseMipTailFirstLod) {
+					if (level == _sparseMipTailFirstLod) { getSparseZeroFills(whole, fills); }
+				} else {
+					getSparseZeroFills(whole, fills);
+				}
+			}
+		}
+		getDevice()->zeroTexture(dense, fills.contents());
+	}
+
+#if MVK_XCODE_26 && MVK_MACOS
+	if ( !_sparseDense && getImageType() == VK_IMAGE_TYPE_3D && _sparseMipTailBlocks > 1 ) {
+		MTLHeapDescriptor* heapDesc = [MTLHeapDescriptor new];	// temp retain
+		heapDesc.type = MTLHeapTypePlacement;
+		heapDesc.storageMode = MTLStorageModePrivate;
+		heapDesc.size = (NSUInteger)_sparseMipTailBlocks * MVKPhysicalDevice::kSparseBlockSize;
+		heapDesc.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+		_sparseTailHeap = [getMTLDevice() newHeapWithDescriptor: heapDesc];	// retained
+		[heapDesc release];														// temp release
+		if ( !_sparseTailHeap ) {
+			setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateImage(): Could not create the mip tail memory of a sparse 3D image."));
+			return;
+		}
+		getDevice()->makeResident(_sparseTailHeap);
+		_sparseTailBound.resize(_sparseMipTailBlocks, false);
+	}
+#endif
+
+	MVKImageMemoryBinding* memoryBinding = _planes[0]->getMemoryBinding();
+	memoryBinding->_byteCount = (VkDeviceSize)_sparseLayerBlocks * _arrayLayers * MVKPhysicalDevice::kSparseBlockSize;
+	memoryBinding->_byteAlignment = MVKPhysicalDevice::kSparseBlockSize;
+}
+
+void MVKImage::getSparseZeroFills(const MVKSparseTextureMapping& mapping, MVKSmallVector<MVKTextureZeroFill, 8>& fills) {
+	MVKPixelFormats* pixFmts = getPixelFormats();
+	MTLPixelFormat mtlFmt = getMTLPixelFormat(0);
+	uint32_t blockBytes = pixFmts->getBytesPerBlock(mtlFmt);
+	VkExtent2D blockTexels = pixFmts->getBlockTexelSize(mtlFmt);
+	auto add = [&](uint32_t level, MTLOrigin origin, MTLSize size) {
+		NSUInteger rows = mvkCeilingDivide<NSUInteger>(size.height, blockTexels.height);
+		NSUInteger bytesPerRow = mvkCeilingDivide<NSUInteger>(size.width, blockTexels.width) * blockBytes;
+		fills.push_back({ level, mapping.slice, origin, size, bytesPerRow, rows * bytesPerRow, std::max<uint32_t>(blockTexels.height, 1) });
+	};
+	if (mapping.level >= _sparseMipTailFirstLod) {
+		// The tail's blocks hold its mips together: zero them all.
+		for (uint32_t level = _sparseMipTailFirstLod; level < _mipLevels; level++) {
+			VkExtent3D extent = getExtent3D(0, level);
+			add(level, MTLOriginMake(0, 0, 0), MTLSizeMake(extent.width, extent.height, extent.depth));
+		}
+		return;
+	}
+	const VkExtent3D& g = _sparseGranularity;
+	VkExtent3D extent = getExtent3D(0, mapping.level);
+	MTLOrigin origin = MTLOriginMake(mapping.region.origin.x * g.width, mapping.region.origin.y * g.height, mapping.region.origin.z * g.depth);
+	if (origin.x >= extent.width || origin.y >= extent.height || origin.z >= extent.depth) { return; }
+	// To the mip's edge at most, which a copy may end at short of a whole block.
+	add(mapping.level, origin, MTLSizeMake(std::min<NSUInteger>(mapping.region.size.width * g.width, extent.width - origin.x),
+										   std::min<NSUInteger>(mapping.region.size.height * g.height, extent.height - origin.y),
+										   std::min<NSUInteger>(mapping.region.size.depth * g.depth, extent.depth - origin.z)));
+}
+
+VkExtent3D MVKImage::getSparseMipBlockCounts(uint32_t mipLevel) {
+	VkExtent3D extent = getExtent3D(0, mipLevel);
+	return { mvkCeilingDivide(extent.width, _sparseGranularity.width),
+			 mvkCeilingDivide(extent.height, _sparseGranularity.height),
+			 mvkCeilingDivide(extent.depth, _sparseGranularity.depth) };
+}
+
+void MVKImage::getSparseMemoryRequirements(uint32_t* pCount, VkSparseImageMemoryRequirements* pRequirements) {
+	if ( !_isSparseResidency ) {
+		*pCount = 0;
+		return;
+	}
+	if ( !pRequirements ) {
+		*pCount = 1;
+		return;
+	}
+	if (*pCount == 0) { return; }
+	*pCount = 1;
+
+	uint32_t propCount = 1;
+	getPhysicalDevice()->getSparseImageFormatProperties(_vkFormat, getImageType(), _samples, _usage, VK_IMAGE_TILING_OPTIMAL,
+														&propCount, &pRequirements->formatProperties);
+	VkDeviceSize block = MVKPhysicalDevice::kSparseBlockSize;
+	pRequirements->imageMipTailFirstLod = _sparseMipTailFirstLod;
+	pRequirements->imageMipTailSize = (VkDeviceSize)_sparseMipTailBlocks * block;
+	pRequirements->imageMipTailOffset = (VkDeviceSize)_sparseMipFirstBlock.back() * block;
+	pRequirements->imageMipTailStride = (VkDeviceSize)_sparseLayerBlocks * block;
+}
+
+// Returns the heap a sparse bind maps onto, or nil to unmap; false if the memory cannot back sparse blocks.
+static bool mvkGetSparseBindHeap(VkDeviceMemory memory, id<MTLHeap>* pHeap) {
+	*pHeap = nil;
+	if ( !memory ) { return true; }
+	*pHeap = ((MVKDeviceMemory*)memory)->getSparseBindingMTLHeap();
+	return *pHeap != nil;
+}
+
+VkResult MVKImage::getSparseMappings(const VkSparseImageMemoryBind& bind, MVKSmallVector<MVKSparseTextureMapping, 8>& mappings) {
+	// An ordinary texture holds all its memory: mapping changes nothing, and unmapping zeros what it covers.
+	if (_sparseDense && bind.memory) { return VK_SUCCESS; }
+	MVKSparseTextureMapping mapping = {};
+	mapping.zero = _sparseDense;
+	if ( !mvkGetSparseBindHeap(bind.memory, &mapping.heap) ) {
+		return reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkQueueBindSparse(): The memory cannot back sparse blocks.");
+	}
+	if (bind.subresource.mipLevel >= _sparseMipTailFirstLod) {
+		return reportError(VK_ERROR_VALIDATION_FAILED_EXT, "vkQueueBindSparse(): Mip level %u is in the mip tail, which is bound with opaque binds.", bind.subresource.mipLevel);
+	}
+	const VkExtent3D& g = _sparseGranularity;
+	VkExtent3D mipExtent = getExtent3D(0, bind.subresource.mipLevel);
+	uint32_t x = (uint32_t)bind.offset.x / g.width, y = (uint32_t)bind.offset.y / g.height, z = (uint32_t)bind.offset.z / g.depth;
+	// The extent may end at the mip's edge, short of a whole block.
+	uint32_t w = mvkCeilingDivide(std::min(bind.extent.width, mipExtent.width - bind.offset.x), g.width);
+	uint32_t h = mvkCeilingDivide(std::min(bind.extent.height, mipExtent.height - bind.offset.y), g.height);
+	uint32_t d = mvkCeilingDivide(std::min(bind.extent.depth, mipExtent.depth - bind.offset.z), g.depth);
+	mapping.region = MTLRegionMake3D(x, y, z, w, h, d);
+	mapping.level = bind.subresource.mipLevel;
+	mapping.slice = bind.subresource.arrayLayer;
+	mapping.heapOffset = bind.memoryOffset / MVKPhysicalDevice::kSparseBlockSize;
+	mappings.push_back(mapping);
+	return VK_SUCCESS;
+}
+
+VkResult MVKImage::getSparseMappings(const VkSparseMemoryBind& bind, MVKSmallVector<MVKSparseTextureMapping, 8>& mappings) {
+	// An ordinary texture holds all its memory: mapping changes nothing, and unmapping zeros what it covers.
+	// Unbound memory of an image without sparse residency is never read, so its unbinds change nothing either.
+	if (_sparseOpaqueDense || (_sparseDense && bind.memory)) { return VK_SUCCESS; }
+	id<MTLHeap> heap = nil;
+	if ( !mvkGetSparseBindHeap(bind.memory, &heap) ) {
+		return reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkQueueBindSparse(): The memory cannot back sparse blocks.");
+	}
+	VkDeviceSize block = MVKPhysicalDevice::kSparseBlockSize;
+	uint32_t first = (uint32_t)(bind.resourceOffset / block);
+	uint32_t count = (uint32_t)mvkCeilingDivide(bind.size, block);
+	NSUInteger heapBlock = bind.memoryOffset / block;
+	uint32_t regularBlocks = _sparseMipFirstBlock.back();
+	std::unique_lock<std::mutex> tailLock(_sparseTailLock, std::defer_lock);
+	bool tailWasBound = false, tailTouched = false;
+	if (_sparseTailHeap) {
+		tailLock.lock();
+		for (bool bound : _sparseTailBound) { tailWasBound |= bound; }
+	}
+
+	for (uint32_t b = first; b < first + count; b++, heapBlock++) {
+		uint32_t layer = b / _sparseLayerBlocks;
+		uint32_t r = b % _sparseLayerBlocks;
+		if (layer >= _arrayLayers) { break; }
+
+		if (_sparseTailHeap && r >= regularBlocks) {
+			_sparseTailBound[r - regularBlocks] = heap != nil;
+			tailTouched = true;
+			continue;
+		}
+
+		MVKSparseTextureMapping mapping = {};
+		mapping.heap = heap;
+		mapping.zero = _sparseDense;
+		mapping.slice = layer;
+		mapping.heapOffset = heapBlock;
+		if (r >= regularBlocks) {
+			// A mip tail block.
+			mapping.level = _sparseMipTailFirstLod;
+			mapping.region = MTLRegionMake2D(r - regularBlocks, 0, 1, 1);
+		} else {
+			uint32_t mip = 0;
+			while (mip + 1 < _sparseMipTailFirstLod && _sparseMipFirstBlock[mip + 1] <= r) { mip++; }
+			VkExtent3D counts = getSparseMipBlockCounts(mip);
+			uint32_t local = r - _sparseMipFirstBlock[mip];
+			mapping.level = mip;
+			mapping.region = MTLRegionMake3D(local % counts.width, (local / counts.width) % counts.height,
+											 local / (counts.width * counts.height), 1, 1, 1);
+		}
+
+		// Extend the previous mapping along its row when this block follows it.
+		if ( !mappings.empty() ) {
+			auto& prev = mappings.back();
+			if (prev.heap == mapping.heap && prev.level == mapping.level && prev.slice == mapping.slice &&
+				r < regularBlocks && prev.region.origin.y == mapping.region.origin.y && prev.region.origin.z == mapping.region.origin.z &&
+				prev.region.size.height == 1 && prev.region.size.depth == 1 &&
+				prev.region.origin.x + prev.region.size.width == mapping.region.origin.x &&
+				(!heap || prev.heapOffset + prev.region.size.width == mapping.heapOffset)) {
+				prev.region.size.width++;
+				continue;
+			}
+		}
+		mappings.push_back(mapping);
+	}
+
+	// The 3D mip tail on the image's own heap: mapped whole while any of its blocks is bound.
+	if (tailTouched) {
+		bool tailIsBound = false;
+		for (bool bound : _sparseTailBound) { tailIsBound |= bound; }
+		if (tailIsBound != tailWasBound) {
+			MVKSparseTextureMapping mapping = {};
+			mapping.heap = tailIsBound ? _sparseTailHeap : nil;
+			mapping.level = _sparseMipTailFirstLod;
+			mapping.region = MTLRegionMake2D(0, 0, _sparseMipTailBlocks, 1);
+			mappings.push_back(mapping);
+		}
+	}
+	return VK_SUCCESS;
 }
 
 VkResult MVKImage::bindDeviceMemory2(const VkBindImageMemoryInfo* pBindInfo) {
@@ -1312,6 +1618,8 @@ MVKImage::MVKImage(MVKDevice* device, const VkImageCreateInfo* pCreateInfo) : MV
     }
     _hasExpectedTexelSize = _hasChromaSubsampling || (pixFmts->getBytesPerBlock(_planes[0]->_mtlPixFmt) == pixFmts->getBytesPerBlock(_vkFormat));
 
+	if (mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) { initSparse(pCreateInfo); }
+
 	if (pExtMemInfo) { initExternalMemory(pExtMemInfo->handleTypes); }
 
 	// Setting Metal objects directly will override Vulkan settings.
@@ -1497,6 +1805,10 @@ void MVKImage::initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes) {
 }
 
 MVKImage::~MVKImage() {
+	if (_sparseTailHeap) {
+		getDevice()->removeResidency(_sparseTailHeap);
+		[_sparseTailHeap release];
+	}
 	mvkDestroyContainerContents(_memoryBindings);
 	mvkDestroyContainerContents(_planes);
     releaseIOSurface();

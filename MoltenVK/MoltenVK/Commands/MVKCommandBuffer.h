@@ -30,6 +30,7 @@
 
 class MVKCommandPool;
 class MVKQueueCommandBufferSubmission;
+class MVKBuffer;
 class MVKCommandEncoder;
 class MVKCommandEncodingPool;
 class MVKRenderPass;
@@ -251,8 +252,12 @@ public:
 	/** Returns the Vulkan API opaque object controlling this object. */
 	MVKVulkanAPIObject* getVulkanAPIObject() override { return _cmdBuffer->getVulkanAPIObject(); };
 
-	/** Encode commands from the command buffer onto the Metal command buffer. */
-	void encode(id<MTLCommandBuffer> mtlCmdBuff, MVKCommandEncodingContext* pEncodingContext);
+	/**
+	 * Encode commands from the command buffer onto the Metal command buffer,
+	 * which is the active MTLCommandBuffer of the queue submission, if there is one.
+	 */
+	void encode(id<MTLCommandBuffer> mtlCmdBuff, MVKCommandEncodingContext* pEncodingContext,
+				MVKQueueCommandBufferSubmission* pSubmission = nullptr);
     
     void beginEncoding(id<MTLCommandBuffer> mtlCmdBuff, MVKCommandEncodingContext* pEncodingContext);
     void encodeCommands(MVKCommand* command);
@@ -352,6 +357,15 @@ public:
 	 * to each switch between render, compute, and BLIT encoding.
 	 */
 	void endCurrentMetalEncoding();
+
+	/** Notes a write to the buffer, which, if it is a sparse buffer with texel buffer views, a barrier must flush to them. */
+	void noteBufferWrite(MVKBuffer* mvkBuffer);
+
+	/**
+	 * Where a sparse buffer with texel buffer views was written, ends the MTLCommandBuffer and continues in another
+	 * that waits for it on a MTLSharedEvent, which makes the writes seen through the views. At barriers.
+	 */
+	void flushSparseAliases();
 
 	/** Ends encoding operations on the current Metal command encoder if it is a rendering encoder. */
 	void endMetalRenderEncoding();
@@ -553,6 +567,7 @@ protected:
 	MVKCommandUse _mtlComputeEncoderUse;
 	uint32_t _mtlComputeEncoderStages;
 	MVKCommandUse _mtlBlitEncoderUse;
+	MVKQueueCommandBufferSubmission* _submission = nullptr;	// Null where the command buffer is encoded ahead of a submission
 	bool _isRenderingEntireAttachment;
 	bool _hasMTLRenderEncoderVisibilityResultBuffer;
 };

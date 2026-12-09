@@ -24,6 +24,9 @@
 #include "MVKFoundation.h"
 #include "MVKOSExtensions.h"
 #include "MVKGPUCapture.h"
+#include "MVKBuffer.h"
+#include "MVKDeviceMemory.h"
+#include <unordered_map>
 
 using namespace std;
 
@@ -149,6 +152,47 @@ VkResult MVKQueue::submit(const VkPresentInfoKHR* pPresentInfo) {
 	return submit(new MVKQueuePresentSurfaceSubmission(this, pPresentInfo));
 }
 
+VkResult MVKQueue::bindSparse(uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence) {
+	if ( !getPhysicalDevice()->supportsSparseResources() || !ensureSparseMappingQueue() ) {
+		return reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkQueueBindSparse(): Sparse binding is not supported.");
+	}
+
+	// Fence-only submission
+	if (bindInfoCount == 0 && fence) {
+		return submit(new MVKQueueCommandBufferSubmission(this, (VkSubmitInfo*)nullptr, fence, kMVKCommandUseQueueSubmit));
+	}
+
+	VkResult rslt = VK_SUCCESS;
+	for (uint32_t bIdx = 0; bIdx < bindInfoCount; bIdx++) {
+		VkFence fenceOrNil = (bIdx == (bindInfoCount - 1)) ? fence : VK_NULL_HANDLE; // last one gets the fence
+		VkResult subRslt = submit(new MVKQueueSparseBindSubmission(this, &pBindInfo[bIdx], fenceOrNil));
+		if (rslt == VK_SUCCESS) { rslt = subRslt; }
+	}
+	return rslt;
+}
+
+bool MVKQueue::ensureSparseMappingQueue() {
+#if MVK_XCODE_26 && MVK_MACOS
+	if (_mtl4Queue) { return true; }
+	std::unique_lock lock(_execQueueMutex);
+	if (_mtl4Queue) { return true; }
+	@autoreleasepool {
+		NSError* err = nil;
+		id<MTL4CommandQueue> mtl4Queue = [getMTLDevice() newMTL4CommandQueueWithDescriptor: [[MTL4CommandQueueDescriptor new] autorelease]
+																					 error: &err];	// retained
+		if ( !mtl4Queue ) {
+			reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not create the MTL4CommandQueue for sparse binding: %s", err.localizedDescription.UTF8String);
+			return false;
+		}
+		_sparseMappingEvent = [getMTLDevice() newSharedEvent];	// retained
+		_mtl4Queue = mtl4Queue;
+	}
+	return true;
+#else
+	return false;
+#endif
+}
+
 VkResult MVKQueue::waitIdle(MVKCommandUse cmdUse) {
 	if (_execQueue) {
 		std::unique_lock lock(_execQueueMutex);
@@ -176,12 +220,32 @@ id<MTLCommandBuffer> MVKQueue::getMTLCommandBuffer(MVKCommandUse cmdUse, bool re
 	[mtlCmdBuffDesc release];														// temp release
 
 	addPerformanceInterval(getPerformanceStats().queue.retrieveMTLCommandBuffer, startTime);
+	// Sparse mappings made on this queue precede its later work: wait for them unless they are done already.
+	// (Under a GPU capture scope they always are: MVKQueueSparseBindSubmission waits for them on the CPU, so
+	// captured command buffers don't wait on the MTL4 queue's signals, which a capture doesn't replay.)
+	uint64_t sparseMappingsDone = _sparseMappingsDoneValue.load();
+	if (sparseMappingsDone && _sparseMappingEvent.signaledValue < sparseMappingsDone) {
+		[mtlCmdBuff encodeWaitForEvent: _sparseMappingEvent value: sparseMappingsDone];
+	}
+	uint64_t sparseAliasSignaled = _sparseAliasSignaledValue.load();
+	if (sparseAliasSignaled && _sparseAliasEvent.signaledValue < sparseAliasSignaled) {
+		[mtlCmdBuff encodeWaitForEvent: _sparseAliasEvent value: sparseAliasSignaled];
+	}
 	NSString* mtlCmdBuffLabel = getMTLCommandBufferLabel(cmdUse);
 	setMetalObjectLabel(mtlCmdBuff, mtlCmdBuffLabel);
 	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) { handleMTLCommandBufferError(mtlCB); }];
 
 	if ( !mtlCmdBuff ) { reportError(VK_ERROR_OUT_OF_POOL_MEMORY, "%s could not be acquired.", mtlCmdBuffLabel.UTF8String); }
 	return mtlCmdBuff;
+}
+
+void MVKQueue::encodeSparseAliasSignal(id<MTLCommandBuffer> mtlCmdBuff) {
+	if ( !_sparseAliasWritePending || !mtlCmdBuff ) { return; }
+	if ( !_sparseAliasEvent ) { _sparseAliasEvent = [getMTLDevice() newSharedEvent]; }	// retained
+	uint64_t value = ++_sparseAliasEventValue;
+	[mtlCmdBuff encodeSignalEvent: _sparseAliasEvent value: value];
+	_sparseAliasSignaledValue.store(value);
+	_sparseAliasWritePending = false;
 }
 
 NSString* MVKQueue::getMTLCommandBufferLabel(MVKCommandUse cmdUse) {
@@ -343,6 +407,9 @@ MVKQueue::~MVKQueue() {
 	destroyExecQueue();
 	_submissionCaptureScope->destroy();
 	_device->removeResidencySet(_mtlQueue);
+	[_mtl4Queue release];
+	[_sparseMappingEvent release];
+	[_sparseAliasEvent release];
 
 	[_mtlCmdBuffLabelBeginCommandBuffer release];
 	[_mtlCmdBuffLabelQueueSubmit release];
@@ -544,6 +611,7 @@ VkResult MVKQueueCommandBufferSubmission::commitActiveMTLCommandBuffer(bool sign
 	// may destroy this instance before this function ends.
 	id<MTLCommandBuffer> mtlCmdBuff = signalCompletion ? getActiveMTLCommandBuffer() : _activeMTLCommandBuffer;
 	_activeMTLCommandBuffer = nil;
+	_queue->encodeSparseAliasSignal(mtlCmdBuff);
 
 	uint64_t startTime = getPerformanceTimestamp();
 	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
@@ -703,6 +771,218 @@ MVKQueueFullCommandBufferSubmission<N>::MVKQueueFullCommandBufferSubmission(MVKQ
 			setConfigurationResult(_cmdBuffers.back().commandBuffer->getConfigurationResult());
 		}
 	}
+}
+
+
+#pragma mark -
+#pragma mark MVKQueueSparseBindSubmission
+
+// VkBindSparseInfo carries its semaphores like VkSubmitInfo does, including the timeline values in its
+// pNext chain, but with no wait stage masks.
+static const VkSubmitInfo* mvkSubmitInfoFromBindSparseInfo(const VkBindSparseInfo* pBindInfo) {
+	static thread_local MVKSmallVector<VkPipelineStageFlags, 8> waitStages;
+	static thread_local VkSubmitInfo submitInfo;
+	waitStages.resize(pBindInfo->waitSemaphoreCount);
+	for (auto& stage : waitStages) { stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT; }
+	mvkClear(&submitInfo);
+	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submitInfo.pNext = pBindInfo->pNext;
+	submitInfo.waitSemaphoreCount = pBindInfo->waitSemaphoreCount;
+	submitInfo.pWaitSemaphores = pBindInfo->pWaitSemaphores;
+	submitInfo.pWaitDstStageMask = waitStages.data();
+	submitInfo.signalSemaphoreCount = pBindInfo->signalSemaphoreCount;
+	submitInfo.pSignalSemaphores = pBindInfo->pSignalSemaphores;
+	return &submitInfo;
+}
+
+MVKQueueSparseBindSubmission::MVKQueueSparseBindSubmission(MVKQueue* queue, const VkBindSparseInfo* pBindInfo, VkFence fence) :
+	MVKQueueCommandBufferSubmission(queue, mvkSubmitInfoFromBindSparseInfo(pBindInfo), fence, kMVKCommandUseQueueSubmit) {
+
+	VkDeviceSize block = MVKPhysicalDevice::kSparseBlockSize;
+
+	for (uint32_t i = 0; i < pBindInfo->bufferBindCount; i++) {
+		const auto& bufferBind = pBindInfo->pBufferBinds[i];
+		auto* mvkBuff = (MVKBuffer*)bufferBind.buffer;
+		for (uint32_t j = 0; j < bufferBind.bindCount; j++) {
+			const auto& bind = bufferBind.pBinds[j];
+			id<MTLHeap> heap = nil;
+			if (bind.memory) {
+				heap = ((MVKDeviceMemory*)bind.memory)->getSparseBindingMTLHeap();
+				if ( !heap ) {
+					setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkQueueBindSparse(): The memory cannot back sparse blocks."));
+					continue;
+				}
+			}
+			BufferMapping mapping;
+			mapping.mvkBuffer = mvkBuff;
+			mapping.buffer = [mvkBuff->getMTLBuffer() retain];
+			mapping.heap = [heap retain];
+			mapping.blocks = NSMakeRange(bind.resourceOffset / block, mvkCeilingDivide(bind.size, block));
+			mapping.heapOffset = bind.memoryOffset / block;
+			_bufferMappings.push_back(mapping);
+		}
+	}
+
+	MVKSmallVector<MVKSparseTextureMapping, 8> mappings;
+	auto addTextureMappings = [&](MVKImage* mvkImg) {
+		id<MTLTexture> texture = mvkImg->getMTLTexture(0);
+		MVKSmallVector<MVKTextureZeroFill, 8> fills;
+		for (auto& mapping : mappings) {
+			if (mapping.zero) {
+				mvkImg->getSparseZeroFills(mapping, fills);
+				continue;
+			}
+			[mapping.heap retain];
+			_textureMappings.push_back({ [texture retain], mapping });
+		}
+		if ( !fills.empty() ) {
+			ZeroFills zero;
+			zero.texture = [texture retain];
+			zero.fills.assign(fills.begin(), fills.end());
+			_zeroFills.push_back(std::move(zero));
+		}
+		mappings.clear();
+	};
+	for (uint32_t i = 0; i < pBindInfo->imageOpaqueBindCount; i++) {
+		const auto& opaqueBind = pBindInfo->pImageOpaqueBinds[i];
+		auto* mvkImg = (MVKImage*)opaqueBind.image;
+		for (uint32_t j = 0; j < opaqueBind.bindCount; j++) {
+			VkResult rslt = mvkImg->getSparseMappings(opaqueBind.pBinds[j], mappings);
+			if (rslt != VK_SUCCESS) { setConfigurationResult(rslt); }
+		}
+		addTextureMappings(mvkImg);
+	}
+	for (uint32_t i = 0; i < pBindInfo->imageBindCount; i++) {
+		const auto& imageBind = pBindInfo->pImageBinds[i];
+		auto* mvkImg = (MVKImage*)imageBind.image;
+		for (uint32_t j = 0; j < imageBind.bindCount; j++) {
+			VkResult rslt = mvkImg->getSparseMappings(imageBind.pBinds[j], mappings);
+			if (rslt != VK_SUCCESS) { setConfigurationResult(rslt); }
+		}
+		addTextureMappings(mvkImg);
+	}
+}
+
+void MVKQueueSparseBindSubmission::submitCommandBuffers() {
+#if MVK_XCODE_26 && MVK_MACOS
+	id<MTL4CommandQueue> mtl4Queue = _queue->_mtl4Queue;
+	id<MTLSharedEvent> event = _queue->_sparseMappingEvent;
+
+	// Unmapping blocks of an ordinary texture zeros them, after the semaphore waits in the active MTLCommandBuffer
+	// and before the work after the bind.
+	if ( !_zeroFills.empty() ) {
+		MVKSmallVector<MVKTextureZeroFill, 8> all;
+		for (auto& zero : _zeroFills) { for (auto& fill : zero.fills) { all.push_back(fill); } }
+		MVKDevice* device = getDevice();
+		id<MTLBuffer> zeros = device->newZeroMTLBuffer(all.contents());	// retained
+		id<MTLCommandBuffer> cmdBuff = getActiveMTLCommandBuffer();
+		if (zeros) {
+			id<MTLBlitCommandEncoder> blit = [cmdBuff blitCommandEncoder];
+			for (auto& zero : _zeroFills) { device->encodeZeroFills(blit, zero.texture, zero.fills.contents(), zeros); }
+			[blit endEncoding];
+			[cmdBuff addCompletedHandler: ^(id<MTLCommandBuffer>) { [zeros release]; }];
+		}
+	}
+
+	// The semaphore waits were encoded in the active MTLCommandBuffer (or done on the CPU when it is committed).
+	uint64_t waitsDone = ++_queue->_sparseMappingEventValue;
+	[getActiveMTLCommandBuffer() encodeSignalEvent: event value: waitsDone];
+	commitActiveMTLCommandBuffer();
+	[mtl4Queue waitForEvent: event value: waitsDone];
+
+	// Apply the mappings, batching consecutive operations on the same resource and heap.
+	size_t count = _bufferMappings.size();
+	for (size_t i = 0; i < count; ) {
+		size_t n = 1;
+		while (i + n < count && _bufferMappings[i + n].buffer == _bufferMappings[i].buffer &&
+			   _bufferMappings[i + n].heap == _bufferMappings[i].heap) { n++; }
+		MVKSmallVector<MTL4UpdateSparseBufferMappingOperation, 8> ops;
+		for (size_t k = i; k < i + n; k++) {
+			MTL4UpdateSparseBufferMappingOperation op = {};
+			op.mode = _bufferMappings[k].heap ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap;
+			op.bufferRange = _bufferMappings[k].blocks;
+			op.heapOffset = _bufferMappings[k].heapOffset;
+			ops.push_back(op);
+		}
+		[mtl4Queue updateBufferMappings: _bufferMappings[i].buffer heap: _bufferMappings[i].heap operations: ops.data() count: ops.size()];
+		i += n;
+	}
+
+	// The same blocks of the textures of the buffers' texel buffer views (MVKBuffer::newSparseTexelView()).
+	MVKSmallVector<MVKSparseTexelViewMapping, 4> viewMappings;
+	for (auto& mapping : _bufferMappings) {
+		mapping.mvkBuffer->updateSparseBlocks(mapping.blocks, mapping.heap, mapping.heapOffset, viewMappings);
+	}
+	for (auto& mapping : viewMappings) {
+		MTL4UpdateSparseTextureMappingOperation op = {};
+		op.mode = mapping.heap ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap;
+		op.textureRegion = MTLRegionMake1D(mapping.blocks.location, mapping.blocks.length);
+		op.heapOffset = mapping.heapOffset;
+		[mtl4Queue updateTextureMappings: mapping.texture heap: mapping.heap operations: &op count: 1];
+		[mapping.texture release];
+		[mapping.heap release];
+	}
+
+	// Tier 1 textures' mappings first, then tier 2 textures' (sparse BC textures are tier 2, the rest tier 1:
+	// MVKImagePlane::newMTLTextureDescriptor()), each texture's together and in their order, with an event signal
+	// between the tiers. Metal stalls the queue for 4 s on batches that interleave the tiers (one that maps a tier 1
+	// texture's mip tail, then a tier 2 texture, then that tier 1 texture's other mips, for one), which texture
+	// streaming does all the time. Mappings of different textures don't depend on each other.
+	auto tierOf = [](id<MTLTexture> texture) { return texture.sparseTextureTier == MTLTextureSparseTier2 ? 2 : 1; };
+	std::unordered_map<id<MTLTexture>, size_t> firstUse;
+	for (size_t k = 0; k < _textureMappings.size(); k++) { firstUse.emplace(_textureMappings[k].texture, k); }
+	std::stable_sort(_textureMappings.begin(), _textureMappings.end(), [&](const TextureMapping& a, const TextureMapping& b) {
+		int ta = tierOf(a.texture), tb = tierOf(b.texture);
+		return ta != tb ? ta < tb : firstUse[a.texture] < firstUse[b.texture];
+	});
+	count = _textureMappings.size();
+	for (size_t i = 0; i < count; ) {
+		if (i && tierOf(_textureMappings[i].texture) != tierOf(_textureMappings[i - 1].texture)) {
+			[mtl4Queue signalEvent: event value: ++_queue->_sparseMappingEventValue];
+		}
+		size_t n = 1;
+		while (i + n < count && _textureMappings[i + n].texture == _textureMappings[i].texture &&
+			   _textureMappings[i + n].mapping.heap == _textureMappings[i].mapping.heap) { n++; }
+		MVKSmallVector<MTL4UpdateSparseTextureMappingOperation, 8> ops;
+		for (size_t k = i; k < i + n; k++) {
+			const auto& mapping = _textureMappings[k].mapping;
+			MTL4UpdateSparseTextureMappingOperation op = {};
+			op.mode = mapping.heap ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap;
+			op.textureRegion = mapping.region;
+			op.textureLevel = mapping.level;
+			op.textureSlice = mapping.slice;
+			op.heapOffset = mapping.heapOffset;
+			ops.push_back(op);
+		}
+		[mtl4Queue updateTextureMappings: _textureMappings[i].texture heap: _textureMappings[i].mapping.heap operations: ops.data() count: ops.size()];
+		i += n;
+	}
+
+	// Every MTLCommandBuffer created from now on, starting with the one that signals the
+	// semaphores and fence, waits for the mappings.
+	uint64_t mappingsDone = ++_queue->_sparseMappingEventValue;
+	[mtl4Queue signalEvent: event value: mappingsDone];
+	_queue->_sparseMappingsDoneValue.store(mappingsDone);
+
+	// Under a GPU capture scope, finish the mappings before going on, so that no captured command buffer waits
+	// on the MTL4 queue (a replay never signals it, and hangs).
+	if (getMVKConfig().autoGPUCaptureScope != MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_NONE) {
+		uint64_t start = mvkGetTimestamp();
+		while (event.signaledValue < mappingsDone && mvkGetElapsedMilliseconds(start) < 10000.0) { usleep(50); }
+	}
+#endif
+}
+
+MVKQueueSparseBindSubmission::~MVKQueueSparseBindSubmission() {
+	for (auto& mapping : _bufferMappings) {
+		[mapping.buffer release];
+		[mapping.heap release];
+	}
+	for (auto& mapping : _textureMappings) {
+		[mapping.texture release];
+		[mapping.mapping.heap release];
+	}
+	for (auto& zero : _zeroFills) { [zero.texture release]; }
 }
 
 
