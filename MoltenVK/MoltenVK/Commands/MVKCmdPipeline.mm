@@ -161,11 +161,21 @@ void MVKCmdPipelineBarrier<N>::encode(MVKCommandEncoder* cmdEncoder) {
 #endif
 
 	if (!cmdEncoder->_mtlRenderEncoder && cmdEncoder->isUsingMetalArgumentBuffers() && cmdEncoder->getDevice()->hasResidencySet()) {
-		cmdEncoder->endCurrentMetalEncoding();
-
+		// Barriers from dispatches stay in the compute encoder, when it allows,
+		// rather than ending it and making the next encoder wait for it.
+		uint64_t sourceStages = 0, destStages = 0;
 		for (auto& b : _barriers) {
-			uint64_t sourceStageMask = mvkBarrierStagesFromPipelineStageFlags(b.srcStageMask), destStageMask = mvkBarrierStagesFromPipelineStageFlags(b.dstStageMask);
-			cmdEncoder->setBarrier(sourceStageMask, destStageMask);
+			sourceStages |= mvkBarrierStagesFromPipelineStageFlags(b.srcStageMask);
+			destStages |= mvkBarrierStagesFromPipelineStageFlags(b.dstStageMask);
+		}
+
+		if ( !cmdEncoder->deferBarrierInComputeEncoder(sourceStages, destStages) ) {
+			cmdEncoder->endCurrentMetalEncoding();
+
+			for (auto& b : _barriers) {
+				uint64_t sourceStageMask = mvkBarrierStagesFromPipelineStageFlags(b.srcStageMask), destStageMask = mvkBarrierStagesFromPipelineStageFlags(b.dstStageMask);
+				cmdEncoder->setBarrier(sourceStageMask, destStageMask);
+			}
 		}
 	}
 

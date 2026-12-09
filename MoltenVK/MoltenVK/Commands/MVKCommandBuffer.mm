@@ -723,6 +723,15 @@ void MVKCommandEncoder::setBarrier(uint64_t sourceStageMask, uint64_t destStageM
 	}
 }
 
+bool MVKCommandEncoder::deferBarrierInComputeEncoder(uint64_t sourceStageMask, uint64_t destStageMask) {
+	uint64_t computeStage = 1ull << kMVKBarrierStageCompute;
+	if ( !_mtlComputeEncoder || _mtlComputeEncoderUse != kMVKCommandUseDispatch ||
+		_mtlComputeEncoderStages != computeStage || sourceStageMask != computeStage ) { return false; }
+
+	_deferredBarrierSourceStages |= sourceStageMask;
+	_deferredBarrierDestStages |= destStageMask;
+	return true;
+}
 
 void MVKCommandEncoder::encodeBarrierWaits(MVKCommandUse use) {
 	if (_mtlRenderEncoder) {
@@ -1070,6 +1079,13 @@ void MVKCommandEncoder::endCurrentMetalEncoding() {
 	_mtlComputeEncoderUse = kMVKCommandUseNone;
 	_mtlComputeEncoderStages = 0;
 
+	// Barriers kept in the compute encoder apply to the encoders after it.
+	if (_deferredBarrierSourceStages) {
+		setBarrier(_deferredBarrierSourceStages, _deferredBarrierDestStages);
+		_deferredBarrierSourceStages = 0;
+		_deferredBarrierDestStages = 0;
+	}
+
 	if (_mtlBlitEncoder && _cmdBuffer->_hasStageCounterTimestampCommand) { [_mtlBlitEncoder updateFence: getStageCountersMTLFence()]; }
 	endMetalEncoding(_mtlBlitEncoder);
     _mtlBlitEncoderUse = kMVKCommandUseNone;
@@ -1105,7 +1121,10 @@ static bool shouldStartNewEncoder(MVKCommandUse prev, MVKCommandUse next) {
 
 id<MTLComputeCommandEncoder> MVKCommandEncoder::getMTLComputeEncoder(MVKCommandUse cmdUse) {
 	bool needWaits = false;
-	if (!_mtlComputeEncoder || shouldStartNewEncoder(_mtlComputeEncoderUse, cmdUse)) {
+	// Only dispatches follow a barrier kept in the compute encoder: anything else waits for the encoder to end,
+	// as it would have without it.
+	if (!_mtlComputeEncoder || shouldStartNewEncoder(_mtlComputeEncoderUse, cmdUse) ||
+		(_deferredBarrierSourceStages && cmdUse != kMVKCommandUseDispatch)) {
 		needWaits = true;
 		endCurrentMetalEncoding();
 		_mtlComputeEncoder = [_mtlCmdBuffer computeCommandEncoderWithDispatchType:getDispatchType(cmdUse)];
@@ -1369,6 +1388,8 @@ MVKCommandEncoder::MVKCommandEncoder(MVKCommandBuffer* cmdBuffer, MVKPrefillMeta
 	_mtlComputeEncoder = nil;
 	_mtlComputeEncoderUse = kMVKCommandUseNone;
 	_mtlComputeEncoderStages = 0;
+	_deferredBarrierSourceStages = 0;
+	_deferredBarrierDestStages = 0;
 	_mtlBlitEncoder = nil;
 	_mtlBlitEncoderUse = kMVKCommandUseNone;
 	_pEncodingContext = nullptr;
