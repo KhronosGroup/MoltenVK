@@ -161,6 +161,12 @@ public:
 						uint32_t maxDrawCount,
 						uint32_t stride);
 
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						id<MTLBuffer> indirectMTLBuff,
+						VkDeviceSize indirectMTLBuffOffset,
+						uint32_t drawCount,
+						uint32_t stride);
+
 	void encode(MVKCommandEncoder* cmdEncoder) override;
 
 protected:
@@ -217,4 +223,40 @@ protected:
 	uint32_t _drawCount;
 	id<MTLBuffer> _mtlCountBuffer;
 	VkDeviceSize _mtlCountBufferOffset;
+};
+
+
+#pragma mark -
+#pragma mark MVKCmdExecuteGeneratedCommands
+
+class MVKIndirectCommandsLayout;
+class MVKGraphicsPipeline;
+class MVKMTLBufferAllocation;
+
+/**
+ * vkCmdExecuteGeneratedCommandsEXT(): a kernel expands each sequence of the stream into its action's arguments
+ * (zeroed past the sequence count) and its push constants. Sequences that bind vertex or index buffers draw from an
+ * indirect command buffer that another kernel encodes; the others run as indirect draws or dispatches of their own.
+ */
+class MVKCmdExecuteGeneratedCommands : public MVKCommand {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff, VkBool32 isPreprocessed, const VkGeneratedCommandsInfoEXT* pGeneratedCommandsInfo);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+	void encodeSequences(MVKCommandEncoder* cmdEncoder, const MVKMTLBufferAllocation* args, uint32_t argsSize,
+						 const MVKMTLBufferAllocation* pcBuff, uint32_t pcStride);
+	void encodeIndirectCommandBuffer(MVKCommandEncoder* cmdEncoder, id<MTLIndirectCommandBuffer> icb,
+									 id<MTLRenderPipelineState> icbPipelineState, const MVKMTLBufferAllocation* icbBindings,
+									 const MVKIndexMTLBufferBinding& indexBuffer, const MVKMTLBufferAllocation* pcBuff, uint32_t pcStride);
+
+	MVKIndirectCommandsLayout* _layout = nullptr;
+	id<MTLBuffer> _mtlStream = nil;
+	NSUInteger _mtlStreamOffset = 0;
+	id<MTLBuffer> _mtlCount = nil;
+	NSUInteger _mtlCountOffset = 0;
+	uint32_t _maxSequenceCount = 0;
 };

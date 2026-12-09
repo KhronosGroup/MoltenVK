@@ -142,6 +142,12 @@ public:
 	/** Returns a MTLComputePipelineState for converting a Uint8 index buffer to Uint16. */
 	id<MTLComputePipelineState> getConvertUint8IndicesMTLComputePipelineState();
 
+	/** Returns a MTLComputePipelineState for expanding the sequences of generated commands. */
+	id<MTLComputePipelineState> getCmdExecuteGeneratedCommandsExpandMTLComputePipelineState();
+
+	/** Returns a MTLComputePipelineState for encoding the draws of generated commands into an indirect command buffer. */
+	id<MTLComputePipelineState> getCmdExecuteGeneratedCommandsICBMTLComputePipelineState();
+
 	/** Deletes all the internal resources. */
 	void clear();
 
@@ -184,4 +190,6 @@ protected:
 	id<MTLComputePipelineState> _mtlCopyQueryPoolResultsComputePipelineState = nil;
 	id<MTLComputePipelineState> _mtlAccumOcclusionQueryResultsComputePipelineState = nil;
 	id<MTLComputePipelineState> _mtlConvertUint8IndicesComputePipelineState = nil;
+	id<MTLComputePipelineState> _mtlCmdExecuteGeneratedCommandsExpandComputePipelineState = nil;
+	id<MTLComputePipelineState> _mtlCmdExecuteGeneratedCommandsICBComputePipelineState = nil;
 };

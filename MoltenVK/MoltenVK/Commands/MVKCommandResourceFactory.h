@@ -385,6 +385,12 @@ public:
 	/** Returns a new MTLComputePipelineState for converting a Uint8 index buffer to Uint16. */
 	id<MTLComputePipelineState> newConvertUint8IndicesMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
 
+	/** Returns a new MTLComputePipelineState for expanding the sequences of generated commands. */
+	id<MTLComputePipelineState> newCmdExecuteGeneratedCommandsExpandMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
+	/** Returns a new MTLComputePipelineState for encoding the draws of generated commands into an indirect command buffer. */
+	id<MTLComputePipelineState> newCmdExecuteGeneratedCommandsICBMTLComputePipelineState(MVKVulkanAPIDeviceObject* owner);
+
 
 #pragma mark Construction
 

@@ -118,6 +118,8 @@ struct MVKVertexBufferBinder {
 /** Tracks state that's shared across both render and compute bind points. */
 struct MVKVulkanSharedCommandEncoderState {
 	MVKSmallVector<uint8_t, 128> _pushConstants;
+	id<MTLBuffer> _pushConstantsBuffer = nil;	// Overrides _pushConstants, if set (generated commands).
+	NSUInteger _pushConstantsBufferOffset = 0;
 };
 
 struct MVKDepthClipState {
@@ -494,6 +496,8 @@ public:
 	void bindComputePipeline(MVKComputePipeline* pipeline);
 	/** Binds the given push constants to the Vulkan state, invalidating any necessary resources. */
 	void pushConstants(uint32_t offset, uint32_t size, const void* data);
+	/** Binds push constants from a buffer instead of the ones pushed, until called again with nil. */
+	void setPushConstantsBuffer(id<MTLBuffer> buffer, NSUInteger offset);
 	/** Binds the given descriptor sets to the Vulkan state, invalidating any necessary resources. */
 	void bindDescriptorSets(VkPipelineBindPoint bindPoint,
 	                        MVKPipelineLayout* layout,

@@ -547,4 +547,166 @@ kernel void convertUint8IndicesRaw(device uint8_t* src [[ buffer(0) ]],
 	uint8_t idx = src[pos];
 	dst[pos] = idx;
 }
+
+// VK_EXT_device_generated_commands: each sequence's action arguments (zeroed past the sequence count) and push
+// constants (the current ones, with the tokens' ranges set from the stream or to the sequence index).
+typedef struct {
+	uint32_t sequenceCount;
+	uint32_t stride;
+	uint32_t pushConstantsStride;
+	uint32_t pushConstantsSize;
+	uint32_t argsSize;
+	uint32_t actionOffset;
+	uint32_t tokenCount;
+	uint32_t hasCount;
+} MVKDGCParams;
+
+typedef struct {
+	uint32_t streamOffset;			// ~0u for the sequence index.
+	uint32_t offset;
+	uint32_t size;
+	uint32_t pad;
+} MVKDGCPushConstantToken;
+
+kernel void cmdExecuteGeneratedCommandsExpand(const device uchar* stream [[buffer(0)]],
+                                              const device uint32_t* countBuff [[buffer(1)]],
+                                              constant MVKDGCParams& params [[buffer(2)]],
+                                              constant MVKDGCPushConstantToken* tokens [[buffer(3)]],
+                                              constant uint32_t* basePushConstants [[buffer(4)]],
+                                              device uint32_t* args [[buffer(5)]],
+                                              device uint32_t* pushConstants [[buffer(6)]],
+                                              uint idx [[thread_position_in_grid]]) {
+	if (idx >= params.sequenceCount) { return; }
+	uint32_t count = params.hasCount ? min(countBuff[0], params.sequenceCount) : params.sequenceCount;
+	const device uchar* seq = stream + idx * params.stride;
+	uint32_t argWords = params.argsSize / 4;
+	for (uint32_t w = 0; w < argWords; w++) {
+		uint32_t v = *reinterpret_cast<const device uint32_t*>(seq + params.actionOffset + 4 * w);
+		args[idx * argWords + w] = idx < count ? v : 0u;
+	}
+	if (params.pushConstantsStride) {
+		device uint32_t* pc = pushConstants + idx * (params.pushConstantsStride / 4);
+		for (uint32_t w = 0; w < params.pushConstantsSize / 4; w++) { pc[w] = basePushConstants[w]; }
+		for (uint32_t t = 0; t < params.tokenCount; t++) {
+			MVKDGCPushConstantToken tok = tokens[t];
+			for (uint32_t w = 0; w < tok.size / 4; w++) {
+				pc[tok.offset / 4 + w] = tok.streamOffset == 0xffffffffu ? idx
+					: *reinterpret_cast<const device uint32_t*>(seq + tok.streamOffset + 4 * w);
+			}
+		}
+	}
+}
+
+#if __METAL_VERSION__ >= 310
+// Vertex and index buffer tokens: each sequence becomes a draw of an indirect command buffer, with every buffer the
+// pipeline uses (captured when the draw state was bound, into MVKDGCBindings) and the tokens' buffers overriding them.
+typedef struct {
+	ulong address;
+	uint32_t stride;
+	uint32_t flags;					// 1: the sequence's push constants (address + sequence * pushConstantsStride); 2: with a stride.
+} MVKDGCBufferEntry;
+
+typedef struct {
+	MVKDGCBufferEntry vertexBuffers[31];
+	MVKDGCBufferEntry fragmentBuffers[31];
+	ulong indexAddress;
+	uint32_t indexType;				// MTLIndexType
+	uint32_t primitiveType;			// MTLPrimitiveType
+	uint32_t vertexMask;
+	uint32_t fragmentMask;
+	uint32_t pushConstantsStride;
+	uint32_t viewCount;				// Multiview draws each view as an instance.
+} MVKDGCBindings;
+
+typedef struct {
+	uint32_t streamOffset;
+	uint32_t index;					// The Metal vertex buffer index.
+	uint32_t hasStride;
+	uint32_t pad;
+} MVKDGCVertexBufferToken;
+
+typedef struct {
+	uint32_t sequenceCount;
+	uint32_t stride;
+	uint32_t actionOffset;
+	uint32_t isIndexed;
+	uint32_t hasCount;
+	uint32_t vertexBufferTokenCount;
+	uint32_t indexBufferStreamOffset;	// ~0u for none.
+	uint32_t indexBufferDXGI;
+} MVKDGCICBParams;
+
+typedef struct {
+	command_buffer icb;
+} MVKDGCICB;
+
+static inline ulong mvkDGCReadAddress(const device uchar* p) {
+	const device uint32_t* w = reinterpret_cast<const device uint32_t*>(p);
+	return ulong(w[0]) | (ulong(w[1]) << 32);
+}
+
+kernel void cmdExecuteGeneratedCommandsICB(constant MVKDGCICB& icb [[buffer(0)]],
+                                           const device uchar* stream [[buffer(1)]],
+                                           const device uint32_t* countBuff [[buffer(2)]],
+                                           constant MVKDGCICBParams& params [[buffer(3)]],
+                                           constant MVKDGCVertexBufferToken* vbTokens [[buffer(4)]],
+                                           const device MVKDGCBindings& b [[buffer(5)]],
+                                           uint idx [[thread_position_in_grid]]) {
+	if (idx >= params.sequenceCount) { return; }
+	render_command cmd(icb.icb, idx);
+	uint32_t count = params.hasCount ? min(countBuff[0], params.sequenceCount) : params.sequenceCount;
+	if (idx >= count) { cmd.reset(); return; }
+	const device uchar* seq = stream + idx * params.stride;
+	for (uint32_t i = 0; i < 31; i++) {
+		if ( !(b.vertexMask & (1u << i)) ) { continue; }
+		MVKDGCBufferEntry e = b.vertexBuffers[i];
+		device void* a = reinterpret_cast<device void*>(e.address + ((e.flags & 1) ? ulong(idx) * b.pushConstantsStride : 0));
+		if (e.flags & 2) {
+			cmd.set_vertex_buffer(a, e.stride, i);
+		} else {
+			cmd.set_vertex_buffer(a, i);
+		}
+	}
+	for (uint32_t t = 0; t < params.vertexBufferTokenCount; t++) {
+		// VkBindVertexBufferIndirectCommandEXT: { bufferAddress, size, stride }.
+		MVKDGCVertexBufferToken tok = vbTokens[t];
+		const device uchar* src = seq + tok.streamOffset;
+		device void* a = reinterpret_cast<device void*>(mvkDGCReadAddress(src));
+		if (tok.hasStride) {
+			cmd.set_vertex_buffer(a, reinterpret_cast<const device uint32_t*>(src)[3], tok.index);
+		} else {
+			cmd.set_vertex_buffer(a, tok.index);
+		}
+	}
+	for (uint32_t i = 0; i < 31; i++) {
+		if ( !(b.fragmentMask & (1u << i)) ) { continue; }
+		MVKDGCBufferEntry e = b.fragmentBuffers[i];
+		cmd.set_fragment_buffer(reinterpret_cast<device void*>(e.address + ((e.flags & 1) ? ulong(idx) * b.pushConstantsStride : 0)), i);
+	}
+	const device uint32_t* args = reinterpret_cast<const device uint32_t*>(seq + params.actionOffset);
+	primitive_type prim = primitive_type(b.primitiveType);
+	uint32_t instanceCount = args[1] * max(b.viewCount, 1u);
+	if (params.isIndexed) {
+		ulong indexAddress = b.indexAddress;
+		uint32_t indexType = b.indexType;
+		if (params.indexBufferStreamOffset != ~0u) {
+			// VkBindIndexBufferIndirectCommandEXT: { bufferAddress, size, indexType } (a DXGI_FORMAT in DXGI mode).
+			const device uchar* src = seq + params.indexBufferStreamOffset;
+			indexAddress = mvkDGCReadAddress(src);
+			uint32_t type = reinterpret_cast<const device uint32_t*>(src)[3];
+			indexType = params.indexBufferDXGI ? (type == 57u ? 0u : 1u) : (type == 0u ? 0u : 1u);	// DXGI_FORMAT_R16_UINT, VK_INDEX_TYPE_UINT16
+		}
+		// VkDrawIndexedIndirectCommand: { indexCount, instanceCount, firstIndex, vertexOffset, firstInstance }.
+		if (indexType == 0) {
+			cmd.draw_indexed_primitives(prim, args[0], reinterpret_cast<const device ushort*>(indexAddress) + args[2], instanceCount, int(args[3]), args[4]);
+		} else {
+			cmd.draw_indexed_primitives(prim, args[0], reinterpret_cast<const device uint*>(indexAddress) + args[2], instanceCount, int(args[3]), args[4]);
+		}
+	} else {
+		// VkDrawIndirectCommand: { vertexCount, instanceCount, firstVertex, firstInstance }.
+		cmd.draw_primitives(prim, args[2], args[0], instanceCount, args[3]);
+	}
+}
+#endif
+
 )";

@@ -3992,6 +3992,102 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkSubmitDebugUtilsMessageEXT(
 
 
 #pragma mark -
+#pragma mark VK_EXT_device_generated_commands extension
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkCreateIndirectCommandsLayoutEXT(
+	VkDevice                                    device,
+	const VkIndirectCommandsLayoutCreateInfoEXT* pCreateInfo,
+	const VkAllocationCallbacks*                pAllocator,
+	VkIndirectCommandsLayoutEXT*                pIndirectCommandsLayout) {
+
+	MVKTraceVulkanCallStart();
+	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
+	MVKIndirectCommandsLayout* mvkLayout = mvkDev->createIndirectCommandsLayout(pCreateInfo, pAllocator);
+	*pIndirectCommandsLayout = (VkIndirectCommandsLayoutEXT)mvkLayout;
+	VkResult rslt = mvkLayout->getConfigurationResult();
+	if (rslt < 0) { *pIndirectCommandsLayout = VK_NULL_HANDLE; mvkDev->destroyIndirectCommandsLayout(mvkLayout, pAllocator); }
+	MVKTraceVulkanCallEnd();
+	return rslt;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkDestroyIndirectCommandsLayoutEXT(
+	VkDevice                                    device,
+	VkIndirectCommandsLayoutEXT                 indirectCommandsLayout,
+	const VkAllocationCallbacks*                pAllocator) {
+
+	MVKTraceVulkanCallStart();
+	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
+	mvkDev->destroyIndirectCommandsLayout((MVKIndirectCommandsLayout*)indirectCommandsLayout, pAllocator);
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL VkResult vkCreateIndirectExecutionSetEXT(
+	VkDevice                                    device,
+	const VkIndirectExecutionSetCreateInfoEXT*  pCreateInfo,
+	const VkAllocationCallbacks*                pAllocator,
+	VkIndirectExecutionSetEXT*                  pIndirectExecutionSet) {
+
+	MVKTraceVulkanCallStart();
+	// No stage binds pipelines or shader objects indirectly (supportedIndirectCommandsShaderStagesPipelineBinding
+	// and supportedIndirectCommandsShaderStagesShaderBinding are 0).
+	*pIndirectExecutionSet = VK_NULL_HANDLE;
+	MVKTraceVulkanCallEnd();
+	return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkDestroyIndirectExecutionSetEXT(
+	VkDevice                                    device,
+	VkIndirectExecutionSetEXT                   indirectExecutionSet,
+	const VkAllocationCallbacks*                pAllocator) {}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkUpdateIndirectExecutionSetPipelineEXT(
+	VkDevice                                    device,
+	VkIndirectExecutionSetEXT                   indirectExecutionSet,
+	uint32_t                                    executionSetWriteCount,
+	const VkWriteIndirectExecutionSetPipelineEXT* pExecutionSetWrites) {}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkUpdateIndirectExecutionSetShaderEXT(
+	VkDevice                                    device,
+	VkIndirectExecutionSetEXT                   indirectExecutionSet,
+	uint32_t                                    executionSetWriteCount,
+	const VkWriteIndirectExecutionSetShaderEXT* pExecutionSetWrites) {}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkGetGeneratedCommandsMemoryRequirementsEXT(
+	VkDevice                                    device,
+	const VkGeneratedCommandsMemoryRequirementsInfoEXT* pInfo,
+	VkMemoryRequirements2*                      pMemoryRequirements) {
+
+	MVKTraceVulkanCallStart();
+	// Execution expands the sequences into the command buffer's own memory: the preprocess buffer is unused.
+	MVKDevice* mvkDev = MVKDevice::getMVKDevice(device);
+	pMemoryRequirements->memoryRequirements.size = 16;
+	pMemoryRequirements->memoryRequirements.alignment = 16;
+	pMemoryRequirements->memoryRequirements.memoryTypeBits = mvkDev->getPhysicalDevice()->getAllMemoryTypes();
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdPreprocessGeneratedCommandsEXT(
+	VkCommandBuffer                             commandBuffer,
+	const VkGeneratedCommandsInfoEXT*           pGeneratedCommandsInfo,
+	VkCommandBuffer                             stateCommandBuffer) {
+
+	MVKTraceVulkanCallStart();
+	// Nothing to preprocess: execution expands the sequences.
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdExecuteGeneratedCommandsEXT(
+	VkCommandBuffer                             commandBuffer,
+	VkBool32                                    isPreprocessed,
+	const VkGeneratedCommandsInfoEXT*           pGeneratedCommandsInfo) {
+
+	MVKTraceVulkanCallStart();
+	MVKAddCmd(ExecuteGeneratedCommands, commandBuffer, isPreprocessed, pGeneratedCommandsInfo);
+	MVKTraceVulkanCallEnd();
+}
+
+
+#pragma mark -
 #pragma mark VK_EXT_extended_dynamic_state
 
 MVK_PUBLIC_VULKAN_CORE_ALIAS(vkCmdBindVertexBuffers2, EXT);

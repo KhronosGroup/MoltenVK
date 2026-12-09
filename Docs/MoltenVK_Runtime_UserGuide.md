@@ -340,6 +340,9 @@ In addition to core *Vulkan* functionality, **MoltenVK**  also supports the foll
   - *Initial release limited to Metal Tier 1: 96/128 textures,
     16 samplers, except macOS 11.0 (Big Sur) or later, or on older versions of macOS using
     an Intel GPU, and if Metal argument buffers enabled in config.*
+- `VK_EXT_device_generated_commands`
+  - *Requires Metal 3.1, GPU Tier 2 argument buffers support, and Metal argument buffers enabled in config.
+    Indirect execution sets and tessellation shaders are not supported.*
 - `VK_EXT_extended_dynamic_state`
   - *Requires Metal 3.1 for `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`.*
 - `VK_EXT_extended_dynamic_state2`

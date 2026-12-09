@@ -678,9 +678,14 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
 		exists.buffers.set(resources.implicitBuffers.ids[buffer]);
 		bindings.buffers[idx] = MVKStageResourceBindings::ImplicitBuffer(buffer);
 		switch (nvbuffer) {
-			case MVKNonVolatileImplicitBuffer::PushConstant:
-				bindImmediateData(encoder, mvkEncoder, pushConstants, common._layout->getPushConstantsLength(), idx, binder);
+			case MVKNonVolatileImplicitBuffer::PushConstant: {
+				const MVKVulkanSharedCommandEncoderState& shared = mvkEncoder.getState().vkShared();
+				if (shared._pushConstantsBuffer)
+					binder.setBuffer(encoder, shared._pushConstantsBuffer, shared._pushConstantsBufferOffset, idx);
+				else
+					bindImmediateData(encoder, mvkEncoder, pushConstants, common._layout->getPushConstantsLength(), idx, binder);
 				break;
+			}
 			case MVKNonVolatileImplicitBuffer::Swizzle:
 				bindImmediateData(encoder, mvkEncoder, getImplicitBindingData(implicitBufferData.textureSwizzles, resourceCounts.textureIndex), idx, binder);
 				break;
@@ -1790,6 +1795,12 @@ void MVKCommandEncoderState::bindComputePipeline(MVKComputePipeline* pipeline) {
 void MVKCommandEncoderState::pushConstants(uint32_t offset, uint32_t size, const void* data) {
 	mvkEnsureSize(_vkShared._pushConstants, offset + size);
 	memcpy(_vkShared._pushConstants.data() + offset, data, size);
+	invalidateImplicitBuffer(*this, VK_PIPELINE_BIND_POINT_ALL, MVKNonVolatileImplicitBuffer::PushConstant);
+}
+
+void MVKCommandEncoderState::setPushConstantsBuffer(id<MTLBuffer> buffer, NSUInteger offset) {
+	_vkShared._pushConstantsBuffer = buffer;
+	_vkShared._pushConstantsBufferOffset = offset;
 	invalidateImplicitBuffer(*this, VK_PIPELINE_BIND_POINT_ALL, MVKNonVolatileImplicitBuffer::PushConstant);
 }
 

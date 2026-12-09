@@ -261,6 +261,12 @@ public:
 		return _multiviewMTLPipelineStates.empty() ? _mtlPipelineState : _multiviewMTLPipelineStates.find(mv)->second;
 	}
 
+	/**
+	 * Returns a variant of the main MTLRenderPipelineState that draws from indirect command buffers (generated
+	 * commands), compiled on first use, or nil if the pipeline has none.
+	 */
+	id<MTLRenderPipelineState> getIndirectPipelineState();
+
 	/** Returns the MTLComputePipelineState object for the vertex stage of a tessellated draw with no indices. */
 	id<MTLComputePipelineState> getTessVertexStageState() { return _mtlTessVertexStageState; }
 
@@ -334,6 +340,7 @@ protected:
 	typedef MVKSmallVector<mvk::SPIRVShaderInterfaceVariable, 32> SPIRVShaderInputs;
 
     id<MTLRenderPipelineState> getOrCompilePipeline(MTLRenderPipelineDescriptor* plDesc, id<MTLRenderPipelineState>& plState);
+	void keepIndirectPipelineDescriptor(MTLRenderPipelineDescriptor* plDesc);
     id<MTLComputePipelineState> getOrCompilePipeline(MTLComputePipelineDescriptor* plDesc, id<MTLComputePipelineState>& plState, const char* compilerType);
 	bool compileTessVertexStageState(MTLComputePipelineDescriptor* vtxPLDesc, MVKMTLFunction* pVtxFunctions, VkPipelineCreationFeedback* pVertexFB);
 	bool compileTessControlStageState(MTLComputePipelineDescriptor* tcPLDesc, VkPipelineCreationFeedback* pTessCtlFB);
@@ -393,6 +400,9 @@ protected:
 	id<MTLComputePipelineState> _mtlTessVertexStageIndex32State = nil;
 	id<MTLComputePipelineState> _mtlTessControlStageState = nil;
 	id<MTLRenderPipelineState> _mtlPipelineState = nil;
+	MTLRenderPipelineDescriptor* _mtlIndirectPipelineDescriptor = nil;	// For getIndirectPipelineState().
+	id<MTLRenderPipelineState> _mtlIndirectPipelineState = nil;
+	std::mutex _mtlIndirectPipelineLock;
 
 	MVKShaderImplicitRezBinding _reservedVertexAttributeBufferCount;
 	VkPrimitiveTopology _vkPrimitiveTopology;
