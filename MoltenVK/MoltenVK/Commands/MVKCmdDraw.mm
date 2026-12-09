@@ -1301,6 +1301,13 @@ void MVKCmdDrawIndexedIndirect::encode(MVKCommandEncoder* cmdEncoder, const MVKI
         inControlPointCount = cmdEncoder->getVkGraphics().getPatchControlPoints();
         outControlPointCount = pipeline->getOutputControlPointCount();
         vertexCount = kMVKMaxDrawIndirectVertexCount;
+        // A draw reads no more indexes than the bound index buffer holds, which is often far fewer. Sized for
+        // the maximum, each draw takes over 1 GB of temporary buffers. The size is that of the bound buffer,
+        // also for 8-bit indexes, which have been converted to 16-bit ones by now.
+        if (ibb.size) {
+            VkDeviceSize indexSize = ibb.vkIndexType == VK_INDEX_TYPE_UINT8 ? 1 : mvkMTLIndexTypeSizeInBytes((MTLIndexType)ibb.mtlIndexType);
+            vertexCount = (uint32_t)std::min<VkDeviceSize>(vertexCount, std::max<VkDeviceSize>(ibb.size / indexSize, inControlPointCount));
+        }
         patchCount = mvkCeilingDivide(vertexCount, inControlPointCount);
         VkDeviceSize indirectSize = (sizeof(MTLDispatchThreadgroupsIndirectArguments) + sizeof(MTLDrawPatchIndirectArguments) + sizeof(MTLStageInRegionIndirectArguments)) * _drawCount;
 		paramsIncr = std::max((size_t)dvcLimits.minUniformBufferOffsetAlignment, sizeof(uint32_t) * 2);
