@@ -182,13 +182,20 @@ class MVKGPUCounterQueryPool : public MVKQueryPool {
 public:
 
 	/** Returns whether a MTLCounterBuffer is being used by this query pool. */
-	bool hasMTLCounterBuffer() { return _mtlCounterBuffer != nil; }
+	bool hasMTLCounterBuffer() { return !_mtlCounterBuffers.empty(); }
 
 	/**
-	 * Returns the MTLCounterBuffer being used by this query pool,
-	 * or returns nil if GPU counters are not supported.
-	 * */
-	id<MTLCounterSampleBuffer> getMTLCounterBuffer() { return _mtlCounterBuffer; }
+	 * Returns the MTLCounterSampleBuffer holding the query, and sets sampleIndex to the query's sample index in it,
+	 * or returns nil if GPU counters are not supported. A Metal counter sample buffer holds at most 32 KB, so a pool
+	 * with more queries than kMVKCounterSamplesPerBuffer spreads them over several buffers.
+	 */
+	id<MTLCounterSampleBuffer> getMTLCounterBuffer(uint32_t query, NSUInteger& sampleIndex) {
+		sampleIndex = query % kMVKCounterSamplesPerBuffer;
+		return _mtlCounterBuffers.empty() ? nil : _mtlCounterBuffers[query / kMVKCounterSamplesPerBuffer];
+	}
+
+	/** The most samples one MTLCounterSampleBuffer holds: Metal allows 32 KB, and a sample takes 8 bytes. */
+	static constexpr uint32_t kMVKCounterSamplesPerBuffer = 4096;
 
 	MVKGPUCounterQueryPool(MVKDevice* device, const VkQueryPoolCreateInfo* pCreateInfo);
 
@@ -199,7 +206,22 @@ protected:
 									id<MTLCounterSet> mtlCounterSet,
 									const char* queryTypeName);
 
-	id<MTLCounterSampleBuffer> _mtlCounterBuffer;
+	/**
+	 * Calls fn(buffer, range of samples in it, index of the range's first query from firstQuery)
+	 * for each counter buffer the range of queries spans.
+	 */
+	template<typename F> void forEachCounterBufferRange(uint32_t firstQuery, uint32_t queryCount, F fn) {
+		uint32_t done = 0;
+		while (done < queryCount) {
+			uint32_t query = firstQuery + done;
+			uint32_t inBuff = query % kMVKCounterSamplesPerBuffer;
+			uint32_t count = std::min(queryCount - done, kMVKCounterSamplesPerBuffer - inBuff);
+			fn(_mtlCounterBuffers[query / kMVKCounterSamplesPerBuffer], NSMakeRange(inBuff, count), done);
+			done += count;
+		}
+	}
+
+	MVKSmallVector<id<MTLCounterSampleBuffer>, 1> _mtlCounterBuffers;
 };
 
 
