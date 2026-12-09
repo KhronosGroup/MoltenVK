@@ -407,6 +407,28 @@ VkResult mvkWaitSemaphores(MVKDevice* device,
 		return device->getConfigurationResult();
 	}
 
+	// Waiting on one semaphore backed by a MTLSharedEvent, the thread waits on the event itself, which wakes it as the
+	// event is signaled, without a listener's handler on another thread. In slices, so a lost device ends the wait.
+	// The event's wait has a timeout in milliseconds, so shorter timeouts go through the listener.
+	if (pWaitInfo->semaphoreCount == 1 && timeout >= 1000000) {
+		if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+			id<MTLSharedEvent> mtlEvent = ((MVKTimelineSemaphore*)pWaitInfo->pSemaphores[0])->getMTLSharedEvent();
+			if (mtlEvent) {
+				uint64_t value = pWaitInfo->pValues[0];
+				uint64_t startTime = mvkGetTimestamp();
+				double timeoutMS = (double)timeout / 1e6;
+				while (true) {
+					if (device->getConfigurationResult() != VK_SUCCESS) { return device->getConfigurationResult(); }
+					if (mtlEvent.signaledValue >= value) { return VK_SUCCESS; }
+					double remainingMS = timeoutMS - mvkGetElapsedMilliseconds(startTime);
+					if (remainingMS <= 0) { return VK_TIMEOUT; }
+					uint64_t sliceMS = (uint64_t)std::clamp(remainingMS, 1.0, 50.0);
+					if ([mtlEvent waitUntilSignaledValue: value timeoutMS: sliceMS]) { return VK_SUCCESS; }
+				}
+			}
+		}
+	}
+
 	VkResult rslt = VK_SUCCESS;
 	bool waitAny = mvkIsAnyFlagEnabled(pWaitInfo->flags, VK_SEMAPHORE_WAIT_ANY_BIT);
 	bool alreadySignaled = false;
