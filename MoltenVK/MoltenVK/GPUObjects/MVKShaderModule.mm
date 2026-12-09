@@ -270,8 +270,9 @@ MVKShaderLibrary::MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
 MVKShaderLibrary::MVKShaderLibrary(const MVKShaderLibrary& other) :
 	MVKBaseDeviceObject(other._device),
 	_owner(other._owner),
-	_maySpecializeWithMacro(other._maySpecializeWithMacro),
-	_specializationVariants(other._specializationVariants) {
+	_maySpecializeWithMacro(other._maySpecializeWithMacro) {
+	// The specialization variants are not copied. Each library deletes its own variants, so a copy holding the
+	// same pointers deleted them a second time. The copy compiles its variants again when they are asked for.
 
 	_mtlLibrary = [other._mtlLibrary retain];
 	_shaderConversionResultInfo = other._shaderConversionResultInfo;
