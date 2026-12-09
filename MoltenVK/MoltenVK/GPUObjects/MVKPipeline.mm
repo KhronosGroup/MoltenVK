@@ -2137,6 +2137,10 @@ uint32_t MVKGraphicsPipeline::getImplicitBufferIndex(MVKShaderStage stage, uint3
 void MVKGraphicsPipeline::initReservedVertexAttributeBufferCount(const VkGraphicsPipelineCreateInfo* pCreateInfo) {
 	int32_t maxBinding = -1;
 	uint32_t xltdBuffCnt = 0;
+	// Translated bindings are only made for static strides (see addVertexInputToShaderConversionConfig()).
+	// With a dynamic stride, the stride in the create info is ignored, and counting it here would reserve
+	// buffer indexes that are never used, pushing the implicit buffers onto the descriptor buffers.
+	bool isVtxStrideStatic = !_dynamicStateFlags.has(MVKRenderStateFlag::VertexStride);
 
 	const VkPipelineVertexInputStateCreateInfo* pVI = pCreateInfo->pVertexInputState;
 	uint32_t vaCnt = pVI->vertexAttributeDescriptionCount;
@@ -2156,7 +2160,7 @@ void MVKGraphicsPipeline::initReservedVertexAttributeBufferCount(const VkGraphic
 			if (pVKVA->binding == pVKVB->binding) {
 				uint32_t attrSize = getPixelFormats()->getBytesPerBlock(pVKVA->format);
 				uint32_t vaOffset = pVKVA->offset;
-				if (vaOffset && vaOffset + attrSize > pVKVB->stride) {
+				if (isVtxStrideStatic && vaOffset && vaOffset + attrSize > pVKVB->stride) {
 					xltdBuffCnt++;
 				}
 			}
