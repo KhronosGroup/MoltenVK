@@ -185,11 +185,10 @@ void MVKSwapchain::markFrameInterval() {
 	}
 }
 
-VkResult MVKSwapchain::getRefreshCycleDuration(VkRefreshCycleDurationGOOGLE *pRefreshCycleDuration) {
-	if (_device->getConfigurationResult() != VK_SUCCESS) { return _device->getConfigurationResult(); }
-
+// The refresh cycle of the screen showing the layer. On macOS, finding the screen waits for the main thread.
+static uint64_t mvkGetRefreshCycleDurationNS(CAMetalLayer* mtlLayer) {
 #if MVK_MACOS && !MVK_MACCAT
-    auto* screen = getCAMetalLayer().screenMVK;        // Will be nil if headless
+    auto* screen = mtlLayer.screenMVK;        // Will be nil if headless
 	double framesPerSecond = 60;
 	if (screen) {
 		CGDirectDisplayID displayId = [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
@@ -205,15 +204,35 @@ VkResult MVKSwapchain::getRefreshCycleDuration(VkRefreshCycleDurationGOOGLE *pRe
 #elif MVK_VISIONOS
 	NSInteger framesPerSecond = 90;		// TODO: See if this can be obtained from OS instead
 #else
-    auto* screen = getCAMetalLayer().screenMVK;        // Will be nil if headless
+    auto* screen = mtlLayer.screenMVK;        // Will be nil if headless
 	NSInteger framesPerSecond = 60;
 	if ([screen respondsToSelector: @selector(maximumFramesPerSecond)]) {
 		framesPerSecond = screen.maximumFramesPerSecond;
 	}
 #endif
+	return (uint64_t)1e9 / framesPerSecond;
+}
 
-	pRefreshCycleDuration->refreshDuration = (uint64_t)1e9 / framesPerSecond;
+VkResult MVKSwapchain::getRefreshCycleDuration(VkRefreshCycleDurationGOOGLE *pRefreshCycleDuration) {
+	if (_device->getConfigurationResult() != VK_SUCCESS) { return _device->getConfigurationResult(); }
+
+	pRefreshCycleDuration->refreshDuration = mvkGetRefreshCycleDurationNS(getCAMetalLayer());
+	_refreshCycleNS = pRefreshCycleDuration->refreshDuration;
 	return VK_SUCCESS;
+}
+
+// The refresh cycle that relative present targets are aligned to, measured on the main thread without waiting for
+// it, because presents are timed in MTLCommandBuffer handlers, and the main thread may be waiting for a present.
+// The app querying the refresh cycle also updates it.
+void MVKSwapchain::sampleRefreshCycleDuration() {
+	CAMetalLayer* mtlLayer = [getCAMetalLayer() retain];
+	if ( !mtlLayer ) { return; }
+	retain();
+	dispatch_async(dispatch_get_main_queue(), ^{
+		_refreshCycleNS = mvkGetRefreshCycleDurationNS(mtlLayer);
+		[mtlLayer release];
+		release();
+	});
 }
 
 VkResult MVKSwapchain::getPastPresentationTiming(uint32_t *pCount, VkPastPresentationTimingGOOGLE *pPresentationTimings) {
@@ -243,6 +262,154 @@ VkResult MVKSwapchain::getPastPresentationTiming(uint32_t *pCount, VkPastPresent
 	return res;
 }
 
+// VK_EXT_present_timing: stage times are on the host clock drawables report their presented times on
+// (mach_absolute_time(), in nanoseconds), which is also what both time domains, VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT
+// and VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT, calibrate to. They never change, so their counter stays at one.
+static const uint64_t kMVKPresentStageLocalTimeDomainId = 0;
+static const uint64_t kMVKSwapchainLocalTimeDomainId = 1;
+static const VkTimeDomainKHR kMVKPresentTimeDomains[] = { VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT, VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT };
+static const uint64_t kMVKPresentTimeDomainIds[] = { kMVKPresentStageLocalTimeDomainId, kMVKSwapchainLocalTimeDomainId };
+static const uint32_t kMVKPresentTimeDomainCount = 2;
+static const uint64_t kMVKPresentTimeDomainsCounter = 1;
+static const VkPresentStageFlagsEXT kMVKAllPresentStages = (VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT |
+															VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT |
+															VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT |
+															VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT);
+
+VkResult MVKSwapchain::setPresentTimingQueueSize(uint32_t size) {
+	lock_guard<mutex> lock(_presentTimingLock);
+	if (size < _presentTimings.size()) { return VK_NOT_READY; }
+	_presentTimingQueueSize = size;
+	return VK_SUCCESS;
+}
+
+VkResult MVKSwapchain::getTimingProperties(VkSwapchainTimingPropertiesEXT* pProperties, uint64_t* pCounter) {
+	VkRefreshCycleDurationGOOGLE refresh = {};
+	VkResult rslt = getRefreshCycleDuration(&refresh);
+	if (rslt != VK_SUCCESS) { return rslt; }
+
+	lock_guard<mutex> lock(_presentTimingLock);
+	if (refresh.refreshDuration != _timingPropertiesRefreshNS) {
+		_timingPropertiesRefreshNS = refresh.refreshDuration;
+		_timingPropertiesCounter++;
+	}
+	pProperties->refreshDuration = refresh.refreshDuration;
+	pProperties->refreshInterval = refresh.refreshDuration;	// A fixed refresh rate
+	if (pCounter) { *pCounter = _timingPropertiesCounter; }
+	return VK_SUCCESS;
+}
+
+VkResult MVKSwapchain::getTimeDomainProperties(VkSwapchainTimeDomainPropertiesEXT* pProperties, uint64_t* pCounter) {
+	if (pCounter) { *pCounter = kMVKPresentTimeDomainsCounter; }
+	if ( !pProperties->pTimeDomains && !pProperties->pTimeDomainIds ) {
+		pProperties->timeDomainCount = kMVKPresentTimeDomainCount;
+		return VK_SUCCESS;
+	}
+	uint32_t domainCnt = min(pProperties->timeDomainCount, kMVKPresentTimeDomainCount);
+	for (uint32_t domainIdx = 0; domainIdx < domainCnt; domainIdx++) {
+		if (pProperties->pTimeDomains) { pProperties->pTimeDomains[domainIdx] = kMVKPresentTimeDomains[domainIdx]; }
+		if (pProperties->pTimeDomainIds) { pProperties->pTimeDomainIds[domainIdx] = kMVKPresentTimeDomainIds[domainIdx]; }
+	}
+	pProperties->timeDomainCount = domainCnt;
+	return domainCnt < kMVKPresentTimeDomainCount ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+uint64_t MVKSwapchain::reservePresentTiming(const VkPresentTimingInfoEXT& timingInfo, uint64_t presentId) {
+	lock_guard<mutex> lock(_presentTimingLock);
+	if (_presentTimings.size() >= _presentTimingQueueSize) { return 0; }
+
+	PresentTimingRecord rec = {};
+	rec.token = ++_lastPresentTimingToken;
+	rec.presentId = presentId;
+	rec.targetTime = timingInfo.targetTime;
+	rec.timeDomainId = (timingInfo.timeDomainId == kMVKSwapchainLocalTimeDomainId
+						? kMVKSwapchainLocalTimeDomainId : kMVKPresentStageLocalTimeDomainId);
+	rec.stageQueries = timingInfo.presentStageQueries & kMVKAllPresentStages;
+	rec.stagesRecorded = rec.stageQueries & ~kPresentStagesTimed;	// Stages that are not timed are zero from the start.
+	_presentTimings.push_back(rec);
+	return rec.token;
+}
+
+void MVKSwapchain::setPresentStageTime(uint64_t token, VkPresentStageFlagsEXT stage, uint64_t timeNS) {
+	if ( !token ) { return; }
+
+	lock_guard<mutex> lock(_presentTimingLock);
+	auto recIter = std::lower_bound(_presentTimings.begin(), _presentTimings.end(), token,
+									[](const PresentTimingRecord& rec, uint64_t tkn) { return rec.token < tkn; });
+	if (recIter == _presentTimings.end() || recIter->token != token || !mvkIsAnyFlagEnabled(recIter->stageQueries, stage)) { return; }
+	recIter->stageTimes[__builtin_ctz(stage)] = timeNS;
+	recIter->stagesRecorded |= stage;
+}
+
+VkResult MVKSwapchain::getPastPresentationTiming(const VkPastPresentationTimingInfoEXT* pInfo,
+												 VkPastPresentationTimingPropertiesEXT* pProperties) {
+	bool allowPartial = mvkIsAnyFlagEnabled(pInfo->flags, VK_PAST_PRESENTATION_TIMING_ALLOW_PARTIAL_RESULTS_BIT_EXT);
+	bool allowOutOfOrder = mvkIsAnyFlagEnabled(pInfo->flags, VK_PAST_PRESENTATION_TIMING_ALLOW_OUT_OF_ORDER_RESULTS_BIT_EXT);
+
+	lock_guard<mutex> lock(_presentTimingLock);
+	pProperties->timingPropertiesCounter = _timingPropertiesCounter;
+	pProperties->timeDomainsCounter = kMVKPresentTimeDomainsCounter;
+
+	// The presents with results, in present order. Unless results may come out of order,
+	// a present that has none yet holds back those after it.
+	MVKSmallVector<PresentTimingRecord*, 16> readyRecs;
+	for (auto& rec : _presentTimings) {
+		bool isComplete = rec.stagesRecorded == rec.stageQueries;
+		bool isPartial = allowPartial && mvkIsAnyFlagEnabled(rec.stagesRecorded, kPresentStagesTimed);
+		if (isComplete || isPartial) {
+			readyRecs.push_back(&rec);
+		} else if ( !allowOutOfOrder ) {
+			break;
+		}
+	}
+
+	uint32_t readyCnt = (uint32_t)readyRecs.size();
+	if ( !pProperties->pPresentationTimings ) {
+		pProperties->presentationTimingCount = readyCnt;
+		return VK_SUCCESS;
+	}
+
+	uint32_t timingCnt = min(pProperties->presentationTimingCount, readyCnt);
+	bool hasCompleted = false;
+	for (uint32_t timingIdx = 0; timingIdx < timingCnt; timingIdx++) {
+		auto& rec = *readyRecs[timingIdx];
+		auto& timing = pProperties->pPresentationTimings[timingIdx];
+		timing.presentId = rec.presentId;
+		timing.targetTime = rec.targetTime;
+		timing.timeDomain = (rec.timeDomainId == kMVKSwapchainLocalTimeDomainId
+							 ? VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT : VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT);
+		timing.timeDomainId = rec.timeDomainId;
+		timing.reportComplete = rec.stagesRecorded == rec.stageQueries;
+
+		// Every requested stage is written, a partial result's missing ones as zero, meaning not available.
+		uint32_t stageCnt = 0;
+		for (uint32_t stageIdx = 0; stageIdx < 4; stageIdx++) {
+			VkPresentStageFlagsEXT stage = 1u << stageIdx;
+			if ( !mvkIsAnyFlagEnabled(rec.stageQueries, stage) ) { continue; }
+			if (stageCnt < timing.presentStageCount && timing.pPresentStages) {
+				timing.pPresentStages[stageCnt].stage = stage;
+				timing.pPresentStages[stageCnt].time = mvkIsAnyFlagEnabled(rec.stagesRecorded, stage) ? rec.stageTimes[stageIdx] : 0;
+				stageCnt++;
+			}
+		}
+		timing.presentStageCount = stageCnt;
+
+		// A complete result is returned once, and frees its slot.
+		if (timing.reportComplete) {
+			rec.token = 0;
+			hasCompleted = true;
+		}
+	}
+	if (hasCompleted) {
+		_presentTimings.erase(std::remove_if(_presentTimings.begin(), _presentTimings.end(),
+											 [](const PresentTimingRecord& rec) { return rec.token == 0; }),
+							  _presentTimings.end());
+	}
+	pProperties->presentationTimingCount = timingCnt;
+
+	return timingCnt < readyCnt ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
 VkResult MVKSwapchain::waitForPresent(const VkPresentWait2InfoKHR* pWaitInfo) {
 	std::unique_lock lock(_currentPresentIdMutex);
 	const auto success = _currentPresentIdCondVar.wait_for(lock, std::chrono::nanoseconds(pWaitInfo->timeout), [this, pWaitInfo] {
@@ -254,6 +421,52 @@ VkResult MVKSwapchain::waitForPresent(const VkPresentWait2InfoKHR* pWaitInfo) {
 
 void MVKSwapchain::beginPresentation(const MVKImagePresentInfo& presentInfo) {
 	_unpresentedImageCount++;
+}
+
+// A relative present target: the host time a duration after the previous frame appears, or now if that has passed.
+// Presenting at a time paces windowed presents, where a minimum duration does not. The previous frame may not be
+// on screen yet, so when it appears is predicted: the refresh it was aimed at, on the grid of refreshes through the
+// last frame shown. This frame is aimed at the first refresh at or after the duration, allowing for jitter in the
+// measured times. Core Animation shows a drawable at the first refresh at or after its time, and a time right on a
+// refresh can miss it, so the drawable is presented half a refresh before the refresh it is aimed at.
+double MVKSwapchain::getMinimumDurationPresentTime(uint64_t durationNS) {
+	uint64_t nowNS = (uint64_t)(CACurrentMediaTime() * 1.0e9);
+	lock_guard<mutex> lock(_minimumDurationLock);
+	uint64_t previousNS = _lastMinimumDurationTargetNS;
+	uint64_t shownNS = _lastPresentedNS;
+	uint64_t refreshNS = _refreshCycleNS;
+	bool hasGrid = shownNS && refreshNS;
+	auto gridCeil = [=](uint64_t timeNS) {
+		uint64_t slackNS = refreshNS / 32;
+		uint64_t sinceShownNS = timeNS > shownNS + slackNS ? timeNS - shownNS - slackNS : 0;
+		return shownNS + (sinceShownNS + refreshNS - 1) / refreshNS * refreshNS;
+	};
+
+	uint64_t baseNS;
+	if (previousNS <= shownNS) {
+		baseNS = shownNS;
+	} else if (hasGrid) {
+		baseNS = gridCeil(previousNS);
+	} else {
+		baseNS = previousNS;
+	}
+	uint64_t aimNS = baseNS ? baseNS + durationNS : nowNS;
+	uint64_t presentNS = aimNS;
+	if (hasGrid) {
+		aimNS = gridCeil(aimNS);
+		presentNS = aimNS - refreshNS / 2;
+	}
+	if (presentNS < nowNS) {
+		presentNS = nowNS;
+		aimNS = hasGrid ? gridCeil(nowNS) : nowNS;
+	}
+	_lastMinimumDurationTargetNS = aimNS;
+	return (double)presentNS * 1.0e-9;
+}
+
+void MVKSwapchain::notePresentedTime(uint64_t presentedNS) {
+	lock_guard<mutex> lock(_minimumDurationLock);
+	_lastPresentedNS = std::max(_lastPresentedNS, presentedNS);
 }
 
 void MVKSwapchain::endPresentation(const MVKImagePresentInfo& presentInfo, uint64_t beginPresentTime, uint64_t actualPresentTime) {
@@ -439,6 +652,7 @@ MVKSwapchain::MVKSwapchain(MVKDevice* device, const VkSwapchainCreateInfoKHR* pC
 							   mtlFeats.maxSwapchainImageCount);
 	initCAMetalLayer(pCreateInfo, pScalingInfo, imgCnt);
     initSurfaceImages(pCreateInfo, imgCnt);		// After initCAMetalLayer()
+	sampleRefreshCycleDuration();
 }
 
 // kCAGravityResize is the Metal default

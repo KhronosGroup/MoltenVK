@@ -1573,10 +1573,7 @@ static void signalAndUntrack(const MVKSwapchainSignaler& signaler) {
 
 VkResult MVKPresentableSwapchainImage::acquireAndSignalWhenAvailable(MVKSemaphore* semaphore, MVKFence* fence) {
 
-	// Now that this image is being acquired, release the existing drawable and its texture.
-	// This is not done earlier so the texture is retained for any post-processing such as screen captures, etc.
-	releaseMetalDrawable();
-
+	// The drawable is not released here: a present gives it up (presentCAMetalDrawable()).
 	lock_guard<mutex> lock(_availabilityLock);
 
 	// Upon acquisition, update acquisition ID immediately, to move it to the back of the chain,
@@ -1654,7 +1651,11 @@ VkResult MVKPresentableSwapchainImage::presentCAMetalDrawable(id<MTLCommandBuffe
 	// MTLCommandBuffer scheduled-handler than it is to call MTLCommandBuffer presentDrawable:.
 	// But get current drawable now, intead of in handler, because a new drawable might be acquired by then.
 	// Attach present handler before presenting to avoid race condition.
+	// The present takes this image's reference to the drawable, released when the MTLCommandBuffer completes,
+	// and the next use of this image gets a new drawable. A drawable still referenced once presented may not
+	// report that it was presented until it is released, which would leave this image unavailable.
 	id<CAMetalDrawable> mtlDrwbl = getCAMetalDrawable();
+	_mtlDrawable = nil;
 	MVKSwapchainSignaler signaler = getPresentationSignaler();
 	[mtlCmdBuff addScheduledHandler: ^(id<MTLCommandBuffer> mcb) {
 
@@ -1667,22 +1668,29 @@ VkResult MVKPresentableSwapchainImage::presentCAMetalDrawable(id<MTLCommandBuffe
 		}
 		if (presentInfo.desiredPresentTime) {
 			[mtlDrwbl presentAtTime: (double)presentInfo.desiredPresentTime * 1.0e-9];
+		} else if (presentInfo.minimumPresentDuration) {
+			double presentTime = _swapchain ? _swapchain->getMinimumDurationPresentTime(presentInfo.minimumPresentDuration) : 0;
+			if (presentTime > 0) { [mtlDrwbl presentAtTime: presentTime]; } else { [mtlDrwbl present]; }
 		} else {
 			[mtlDrwbl present];
 		}
 	}];
 
 	// Ensure this image, the drawable, and the present fence are not destroyed while
-	// awaiting MTLCommandBuffer completion. We retain the drawable separately because
-	// a new drawable might be acquired by this image by then.
+	// awaiting MTLCommandBuffer completion. The drawable is retained by the reference taken from this image above.
 	// Signal the fence and notify the swapchain that the present has completed
 	// from this callback, because the last one or two presentation completion
 	// callbacks can occasionally stall.
+	// VK_EXT_present_timing: the present's queue operations end when the MTLCommandBuffer, which waits on the
+	// semaphores, has run.
 	retain();
-	[mtlDrwbl retain];
 	auto* fence = presentInfo.fence;
 	if (fence) { fence->retain(); }
 	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
+		if (presentInfo.presentTimingToken) {
+			uint64_t queueOpsEndNS = mcb.GPUEndTime > 0 ? (uint64_t)(mcb.GPUEndTime * 1.0e9) : mvkGetRuntimeNanoseconds();
+			setPresentStageTime(presentInfo.presentTimingToken, VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT, queueOpsEndNS);
+		}
 		signal(fence);
 		if (fence) { fence->release(); }
 		[mtlDrwbl release];
@@ -1706,7 +1714,10 @@ MVKSwapchainSignaler MVKPresentableSwapchainImage::getPresentationSignaler() {
 		// when an app uses a single semaphore or fence for more than one swapchain image.
 		// Because the semaphore or fence will be signaled by more than one image, it will
 		// get out of sync, and the final use of the image would not be signaled as a result.
-		return _preSignaler;
+		// It is used once: an image presented again without being acquired signals nothing.
+		MVKSwapchainSignaler signaler = _preSignaler;
+		_preSignaler = {};
+		return signaler;
 	} else {
 		// If this image is not yet available, extract and signal the first semaphore and fence.
 		MVKSwapchainSignaler signaler;
@@ -1723,8 +1734,16 @@ void MVKPresentableSwapchainImage::addPresentedHandler(id<CAMetalDrawable> mtlDr
 													   MVKSwapchainSignaler signaler) {
 	beginPresentation(presentInfo);
 
+	// Without a drawable (none could be retrieved), nothing is shown, and no presented handler would make the image
+	// available again.
+	if ( !mtlDrawable ) {
+		endPresentation(presentInfo, signaler);
+		return;
+	}
+
 #if !MVK_OS_SIMULATOR
 	[mtlDrawable addPresentedHandler: ^(id<MTLDrawable> mtlDrwbl) {
+		if (mtlDrwbl.presentedTime > 0) { notePresentedTime(mtlDrwbl.presentedTime * 1.0e9); }
 		endPresentation(presentInfo, signaler, mtlDrwbl.presentedTime * 1.0e9);
 	}];
 #else
@@ -1734,10 +1753,24 @@ void MVKPresentableSwapchainImage::addPresentedHandler(id<CAMetalDrawable> mtlDr
 #endif
 }
 
-// Ensure this image and the swapchain are not destroyed while awaiting presentation
+void MVKPresentableSwapchainImage::notePresentedTime(uint64_t presentedNS) {
+	lock_guard<mutex> lock(_detachmentLock);
+	if (_swapchain) { _swapchain->notePresentedTime(presentedNS); }
+}
+
+void MVKPresentableSwapchainImage::setPresentStageTime(uint64_t token, VkPresentStageFlagsEXT stage, uint64_t timeNS) {
+	lock_guard<mutex> lock(_detachmentLock);
+	if (_swapchain) { _swapchain->setPresentStageTime(token, stage, timeNS); }
+}
+
+// Ensure this image and the swapchain are not destroyed while awaiting presentation.
+// The swapchain may have been destroyed before the present's MTLCommandBuffer was scheduled.
 void MVKPresentableSwapchainImage::beginPresentation(const MVKImagePresentInfo& presentInfo) {
 	retain();
-	_swapchain->beginPresentation(presentInfo);
+	{
+		lock_guard<mutex> lock(_detachmentLock);
+		if (_swapchain) { _swapchain->beginPresentation(presentInfo); }
+	}
 	_beginPresentTime = mvkGetRuntimeNanoseconds();
 	_presentationStartTime = getPerformanceTimestamp();
 }
@@ -1750,6 +1783,7 @@ void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& pr
 	// which should be reasonably accurate (sub-ms) to the presentation time. The presentation
 	// time will not be available if the presentation did not actually happen, such as when
 	// running headless, or on a test harness that is not attached to the windowing system.
+	bool shown = actualPresentTime != 0;
 	if (actualPresentTime == 0) { actualPresentTime = mvkGetRuntimeNanoseconds(); }
 
 	{	// Scope to avoid deadlock if release() is run within detachment lock
@@ -1757,7 +1791,11 @@ void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& pr
 		// VkDevice, have been destroyed by the time of this callback, so do not reference them.
 		lock_guard<mutex> lock(_detachmentLock);
 		if (_device) { addPerformanceInterval(getPerformanceStats().queue.presentSwapchains, _presentationStartTime); }
-		if (_swapchain) { _swapchain->endPresentation(presentInfo, _beginPresentTime, actualPresentTime); }
+		if (_swapchain) {
+			_swapchain->setPresentStageTime(presentInfo.presentTimingToken, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT,
+											shown ? actualPresentTime : 0);
+			_swapchain->endPresentation(presentInfo, _beginPresentTime, actualPresentTime);
+		}
 	}
 
 	// Makes an image available for acquisition by the app.
@@ -1781,6 +1819,7 @@ void MVKPresentableSwapchainImage::makeAvailable() {
 
 	if ( !_availability.isAvailable ) {
 		signalAndUntrack(_preSignaler);
+		_preSignaler = {};
 		for (auto& sig : _availabilitySignalers) {
 			signalAndUntrack(sig);
 		}

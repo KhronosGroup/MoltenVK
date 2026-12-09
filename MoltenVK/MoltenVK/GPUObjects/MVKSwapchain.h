@@ -22,6 +22,7 @@
 #include "MVKImage.h"
 #include "MVKSmallVector.h"
 #include <mutex>
+#include <deque>
 
 #import <Metal/Metal.h>
 
@@ -94,6 +95,35 @@ public:
 	/** VK_GOOGLE_display_timing - returns past presentation times */
 	VkResult getPastPresentationTiming(uint32_t *pCount, VkPastPresentationTimingGOOGLE *pPresentationTimings);
 
+	/**
+	 * VK_EXT_present_timing - the present stages a swapchain reports times for: when the present's queue operations
+	 * have completed, and when the drawable appeared on screen. Other requested stages are reported as zero.
+	 */
+	static constexpr VkPresentStageFlagsEXT kPresentStagesTimed = (VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT |
+																   VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT);
+
+	/** VK_EXT_present_timing - sets the number of results the swapchain keeps until they are retrieved. */
+	VkResult setPresentTimingQueueSize(uint32_t size);
+
+	/** VK_EXT_present_timing - returns the refresh cycle, and the counter that changes when it does. */
+	VkResult getTimingProperties(VkSwapchainTimingPropertiesEXT* pProperties, uint64_t* pCounter);
+
+	/** VK_EXT_present_timing - returns the time domains present stage times are reported in. */
+	VkResult getTimeDomainProperties(VkSwapchainTimeDomainPropertiesEXT* pProperties, uint64_t* pCounter);
+
+	/** VK_EXT_present_timing - returns, and frees the slots of, the results of past presents. */
+	VkResult getPastPresentationTiming(const VkPastPresentationTimingInfoEXT* pInfo,
+									   VkPastPresentationTimingPropertiesEXT* pProperties);
+
+	/**
+	 * VK_EXT_present_timing - reserves a results slot for a present that asks for present stage times.
+	 * Returns zero if the results queue is full, or a token identifying the slot.
+	 */
+	uint64_t reservePresentTiming(const VkPresentTimingInfoEXT& timingInfo, uint64_t presentId);
+
+	/** VK_EXT_present_timing - records the time of a present stage, or zero if it is not known. */
+	void setPresentStageTime(uint64_t token, VkPresentStageFlagsEXT stage, uint64_t timeNS);
+
 	/** Waits for the swapchain present ID to meet or exceed the provided ID. */
 	VkResult waitForPresent(const VkPresentWait2InfoKHR* pWaitInfo);
 
@@ -125,6 +155,9 @@ protected:
 	void endPresentation(const MVKImagePresentInfo& presentInfo, uint64_t beginPresentTime, uint64_t actualPresentTime = 0);
 	void notifyPresentComplete(const MVKImagePresentInfo& presentInfo);
 	void forceUnpresentedImageCompletion();
+	double getMinimumDurationPresentTime(uint64_t durationNS);
+	void sampleRefreshCycleDuration();
+	void notePresentedTime(uint64_t presentedNS);
 
 	MVKSurface* _surface = nullptr;
     MVKWatermark* _licenseWatermark = nullptr;
@@ -134,6 +167,27 @@ protected:
 	VkPastPresentationTimingGOOGLE _presentTimingHistory[kMaxPresentationHistory];
 	std::atomic<uint64_t> _currentAcquisitionID = 0;
 	std::mutex _presentHistoryLock;
+	std::mutex _minimumDurationLock;
+	uint64_t _lastPresentedNS = 0;		// Host clock time the last drawable shown appeared, under _minimumDurationLock
+	uint64_t _lastMinimumDurationTargetNS = 0;
+	std::atomic<uint64_t> _refreshCycleNS = 0;		// Zero until measured
+	// VK_EXT_present_timing: the presents that asked for stage times and whose results have not been retrieved,
+	// in present order, under _presentTimingLock.
+	struct PresentTimingRecord {
+		uint64_t token;
+		uint64_t presentId;
+		uint64_t targetTime;
+		uint64_t timeDomainId;
+		VkPresentStageFlagsEXT stageQueries;
+		VkPresentStageFlagsEXT stagesRecorded;
+		uint64_t stageTimes[4];		// By present stage bit index
+	};
+	std::deque<PresentTimingRecord> _presentTimings;
+	std::mutex _presentTimingLock;
+	uint64_t _lastPresentTimingToken = 0;
+	uint64_t _timingPropertiesCounter = 0;
+	uint64_t _timingPropertiesRefreshNS = 0;
+	uint32_t _presentTimingQueueSize = 0;
 	std::mutex _currentPresentIdMutex;
 	std::condition_variable _currentPresentIdCondVar;
 	uint64_t _currentPresentId = 0;

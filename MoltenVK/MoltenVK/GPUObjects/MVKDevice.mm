@@ -63,7 +63,7 @@ static const uint32_t kNVVendorId = 0x10de;
 [[maybe_unused]] static const uint32_t kAMDRadeonRX6700DeviceId = 0x73df;
 [[maybe_unused]] static const uint32_t kAMDRadeonRX6600DeviceId = 0x73ff;
 
-static const uint32_t kMaxTimeDomains = 2;
+static const uint32_t kMaxTimeDomains = 4;
 
 
 #pragma mark -
@@ -629,6 +629,15 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR: {
 				auto* presentWait2Features = (VkPhysicalDevicePresentWait2FeaturesKHR*)next;
 				presentWait2Features->presentWait2 = true;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT: {
+				// Core Animation presents a drawable at a host time, which is how relative targets are met. Absolute
+				// targets are not supported, because the time a drawable is presented at is not when it is shown.
+				auto* presentTimingFeatures = (VkPhysicalDevicePresentTimingFeaturesEXT*)next;
+				presentTimingFeatures->presentTiming = true;
+				presentTimingFeatures->presentAtAbsoluteTime = false;
+				presentTimingFeatures->presentAtRelativeTime = true;
 				break;
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR: {
@@ -1901,7 +1910,10 @@ VkResult MVKPhysicalDevice::getCalibrateableTimeDomains(uint32_t* pTimeDomainCou
 	// -[MTLDevice sampleTimestamps:gpuTimestamp:] returns the CPU
 	// timestamp in the mach_absolute_time() domain, which is CLOCK_UPTIME_RAW
 	// (cf. Libc/gen/clock_gettime.c).
-	static const VkTimeDomainEXT domains[] = { VK_TIME_DOMAIN_DEVICE_EXT, VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT };
+	// VK_EXT_present_timing: swapchain time domains are on the host clock drawables report their presented times on,
+	// which is also the clock of the CPU timestamp from -[MTLDevice sampleTimestamps:gpuTimestamp:].
+	static const VkTimeDomainEXT domains[] = { VK_TIME_DOMAIN_DEVICE_EXT, VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT,
+											   VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT, VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT };
 	std::copy_n(domains, min(*pTimeDomainCount, kMaxTimeDomains), pTimeDomains);
 	if (*pTimeDomainCount < kMaxTimeDomains) { return VK_INCOMPLETE; }
 	*pTimeDomainCount = kMaxTimeDomains;
@@ -1990,6 +2002,14 @@ VkResult MVKPhysicalDevice::getSurfaceCapabilities(	const VkPhysicalDeviceSurfac
 			}
 			case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR: {
 				((VkSurfaceCapabilitiesPresentWait2KHR*)next)->presentWait2Supported = true;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT: {
+				auto* timingCaps = (VkPresentTimingSurfaceCapabilitiesEXT*)next;
+				timingCaps->presentTimingSupported = true;
+				timingCaps->presentAtAbsoluteTimeSupported = false;
+				timingCaps->presentAtRelativeTimeSupported = true;
+				timingCaps->presentStageQueries = MVKSwapchain::kPresentStagesTimed;
 				break;
 			}
 			default:
@@ -4132,6 +4152,11 @@ void MVKDevice::getCalibratedTimestamps(uint32_t timestampCount,
 			// XXX Should be VK_TIME_DOMAIN_CLOCK_UPTIME_RAW_EXT
 			case VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT:
 				pTimestamps[tsIdx] = cpuStart;
+				break;
+			// Drawables' presented times are on the host clock that sampleTimestamps returns.
+			case VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT:
+			case VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT:
+				pTimestamps[tsIdx] = cpuStamp;
 				break;
 			default:
 				continue;
