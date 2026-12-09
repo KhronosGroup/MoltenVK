@@ -305,7 +305,7 @@ MVKOcclusionQueryPool::~MVKOcclusionQueryPool() {
 #pragma mark MVKGPUCounterQueryPool
 
 MVKGPUCounterQueryPool::MVKGPUCounterQueryPool(MVKDevice* device, const VkQueryPoolCreateInfo* pCreateInfo) :
-	MVKQueryPool(device, pCreateInfo, 1), _mtlCounterBuffer(nil) {}
+	MVKQueryPool(device, pCreateInfo, 1) {}
 
 // To establish the Metal counter sample buffer, this must be called from the construtors
 // of subclasses, because the type of MTLCounterSet is determined by the subclass.
@@ -318,20 +318,28 @@ void MVKGPUCounterQueryPool::initMTLCounterSampleBuffer(const VkQueryPoolCreateI
 		MTLCounterSampleBufferDescriptor* tsDesc = [[[MTLCounterSampleBufferDescriptor alloc] init] autorelease];
 		tsDesc.counterSet = mtlCounterSet;
 		tsDesc.storageMode = MTLStorageModeShared;
-		tsDesc.sampleCount = pCreateInfo->queryCount;
 
-		NSError* err = nil;
-		_mtlCounterBuffer = [getMTLDevice() newCounterSampleBufferWithDescriptor: tsDesc error: &err];
-		if (err) {
-			reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
-						"Could not create MTLCounterSampleBuffer of size %llu, for %d queries, in query pool of type %s. Reverting to emulated behavior. (Error code %li): %s",
-						(VkDeviceSize)pCreateInfo->queryCount * kMVKQuerySlotSizeInBytes, pCreateInfo->queryCount, queryTypeName, (long)err.code, err.localizedDescription.UTF8String);
+		// A counter sample buffer holds at most kMVKCounterSamplesPerBuffer samples, so a larger pool takes several.
+		for (uint32_t first = 0; first < pCreateInfo->queryCount; first += kMVKCounterSamplesPerBuffer) {
+			tsDesc.sampleCount = std::min(pCreateInfo->queryCount - first, kMVKCounterSamplesPerBuffer);
+			NSError* err = nil;
+			id<MTLCounterSampleBuffer> mtlCounterBuffer = [getMTLDevice() newCounterSampleBufferWithDescriptor: tsDesc error: &err];	// retained
+			if ( !mtlCounterBuffer || err ) {
+				reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+							"Could not create MTLCounterSampleBuffer of size %llu, for %d queries, in query pool of type %s. Reverting to emulated behavior. (Error code %li): %s",
+							(VkDeviceSize)tsDesc.sampleCount * kMVKQuerySlotSizeInBytes, pCreateInfo->queryCount, queryTypeName, (long)err.code, err.localizedDescription.UTF8String);
+				[mtlCounterBuffer release];
+				for (auto mtlBuff : _mtlCounterBuffers) { [mtlBuff release]; }
+				_mtlCounterBuffers.clear();
+				return;
+			}
+			_mtlCounterBuffers.push_back(mtlCounterBuffer);
 		}
 	}
 };
 
 MVKGPUCounterQueryPool::~MVKGPUCounterQueryPool() {
-	[_mtlCounterBuffer release];
+	for (auto mtlBuff : _mtlCounterBuffers) { [mtlBuff release]; }
 }
 
 
@@ -345,7 +353,7 @@ void MVKTimestampQueryPool::endQuery(uint32_t query, MVKCommandEncoder* cmdEncod
 
 // If not using MTLCounterSampleBuffer, update timestamp values, then mark queries as available
 void MVKTimestampQueryPool::finishQueries(MVKArrayRef<const uint32_t> queries) {
-	if ( !_mtlCounterBuffer ) {
+	if ( !hasMTLCounterBuffer() ) {
 		uint64_t ts = mvkGetElapsedNanoseconds();
 		for (uint32_t qry : queries) { _timestamps[qry] = ts; }
 	}
@@ -353,8 +361,21 @@ void MVKTimestampQueryPool::finishQueries(MVKArrayRef<const uint32_t> queries) {
 }
 
 NSData* MVKTimestampQueryPool::getQuerySourceData(uint32_t firstQuery, uint32_t queryCount) {
-	if (_mtlCounterBuffer) {
-		return [_mtlCounterBuffer resolveCounterRange: NSMakeRange(firstQuery, queryCount)];
+	if (hasMTLCounterBuffer()) {
+		if (firstQuery / kMVKCounterSamplesPerBuffer == (firstQuery + queryCount - 1) / kMVKCounterSamplesPerBuffer) {
+			NSUInteger sampleIndex;
+			id<MTLCounterSampleBuffer> mtlCounterBuffer = getMTLCounterBuffer(firstQuery, sampleIndex);
+			return [mtlCounterBuffer resolveCounterRange: NSMakeRange(sampleIndex, queryCount)];
+		}
+		NSMutableData* data = [NSMutableData dataWithLength: queryCount * kMVKQuerySlotSizeInBytes];
+		forEachCounterBufferRange(firstQuery, queryCount, [&](id<MTLCounterSampleBuffer> mtlCounterBuffer, NSRange range, uint32_t done) {
+			NSData* resolved = [mtlCounterBuffer resolveCounterRange: range];
+			if (resolved) {
+				memcpy((uint8_t*)data.mutableBytes + done * kMVKQuerySlotSizeInBytes, resolved.bytes,
+					   std::min<NSUInteger>(resolved.length, range.length * kMVKQuerySlotSizeInBytes));
+			}
+		});
+		return data;
 	} else {
 		return [NSData dataWithBytesNoCopy: (void*)&_timestamps[firstQuery]
 									length: queryCount * kMVKQuerySlotSizeInBytes
@@ -368,12 +389,14 @@ void MVKTimestampQueryPool::encodeDirectCopyResults(MVKCommandEncoder* cmdEncode
 													MVKBuffer* destBuffer,
 													VkDeviceSize destOffset,
 													VkDeviceSize stride) {
-	if (_mtlCounterBuffer) {
+	if (hasMTLCounterBuffer()) {
 		id<MTLBlitCommandEncoder> mtlBlitCmdEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyQueryPoolResults);
-		[mtlBlitCmdEnc resolveCounters: _mtlCounterBuffer
-							   inRange: NSMakeRange(firstQuery,  queryCount)
-					 destinationBuffer: destBuffer->getMTLBuffer()
-					 destinationOffset: destBuffer->getMTLBufferOffset() + destOffset];
+		forEachCounterBufferRange(firstQuery, queryCount, [&](id<MTLCounterSampleBuffer> mtlCounterBuffer, NSRange range, uint32_t done) {
+			[mtlBlitCmdEnc resolveCounters: mtlCounterBuffer
+								   inRange: range
+						 destinationBuffer: destBuffer->getMTLBuffer()
+						 destinationOffset: destBuffer->getMTLBufferOffset() + destOffset + done * kMVKQuerySlotSizeInBytes];
+		});
 	} else {
 		MVKQueryPool::encodeDirectCopyResults(cmdEncoder, firstQuery, queryCount, destBuffer, destOffset, stride);
 	}
@@ -389,15 +412,17 @@ id<MTLBuffer> MVKTimestampQueryPool::getResultBuffer(MVKCommandEncoder* cmdEncod
 }
 
 id<MTLComputeCommandEncoder> MVKTimestampQueryPool::encodeComputeCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, uint32_t index) {
-	if (_mtlCounterBuffer) {
+	if (hasMTLCounterBuffer()) {
 		// We first need to resolve from the MTLCounterSampleBuffer into a temp buffer using a
 		// MTLBlitCommandEncoder, before creating the compute encoder and set that temp buffer into it.
 		const MVKMTLBufferAllocation* tempBuff = cmdEncoder->getTempMTLBuffer(queryCount * _queryElementCount * sizeof(uint64_t));
 		id<MTLBlitCommandEncoder> mtlBlitCmdEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseCopyQueryPoolResults);
-		[mtlBlitCmdEnc resolveCounters: _mtlCounterBuffer
-							   inRange: NSMakeRange(firstQuery,  queryCount)
-					 destinationBuffer: tempBuff->_mtlBuffer
-					 destinationOffset: tempBuff->_offset];
+		forEachCounterBufferRange(firstQuery, queryCount, [&](id<MTLCounterSampleBuffer> mtlCounterBuffer, NSRange range, uint32_t done) {
+			[mtlBlitCmdEnc resolveCounters: mtlCounterBuffer
+								   inRange: range
+						 destinationBuffer: tempBuff->_mtlBuffer
+						 destinationOffset: tempBuff->_offset + done * kMVKQuerySlotSizeInBytes];
+		});
 
 		id<MTLComputeCommandEncoder> mtlCmdEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseCopyQueryPoolResults);
 		cmdEncoder->getMtlCompute().bindBuffer(mtlCmdEnc, tempBuff->_mtlBuffer, tempBuff->_offset, index);
@@ -419,7 +444,7 @@ MVKTimestampQueryPool::MVKTimestampQueryPool(MVKDevice* device, const VkQueryPoo
 		initMTLCounterSampleBuffer(pCreateInfo, _device->getTimestampMTLCounterSet(), "VK_QUERY_TYPE_TIMESTAMP");
 
 		// If we don't use a MTLCounterSampleBuffer, allocate memory to hold the timestamps.
-		if ( !_mtlCounterBuffer ) { _timestamps.resize(pCreateInfo->queryCount, 0); }
+		if ( !hasMTLCounterBuffer() ) { _timestamps.resize(pCreateInfo->queryCount, 0); }
 }
 
 

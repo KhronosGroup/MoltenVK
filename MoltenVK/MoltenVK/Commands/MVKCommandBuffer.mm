@@ -1218,17 +1218,19 @@ const MVKMTLBufferAllocation* MVKCommandEncoder::copyToTempMTLBufferAllocation(c
 // Only executes on immediate-mode GPUs. Encode a GPU counter sample command on whichever Metal
 // encoder is currently in use, creating a temporary BLIT encoder if no encoder is currently active.
 // We only encode the GPU sample if the platform allows encoding at the associated pipeline point.
-void MVKCommandEncoder::encodeGPUCounterSample(MVKGPUCounterQueryPool* mvkQryPool, uint32_t sampleIndex, MVKCounterSamplingFlags samplingPoints){
+void MVKCommandEncoder::encodeGPUCounterSample(MVKGPUCounterQueryPool* mvkQryPool, uint32_t query, MVKCounterSamplingFlags samplingPoints){
+	NSUInteger sampleIndex;
+	id<MTLCounterSampleBuffer> mtlCounterBuffer = mvkQryPool->getMTLCounterBuffer(query, sampleIndex);
 	if (_mtlRenderEncoder) {
 		if (mvkIsAnyFlagEnabled(samplingPoints, MVK_COUNTER_SAMPLING_AT_DRAW)) {
-			[_mtlRenderEncoder sampleCountersInBuffer: mvkQryPool->getMTLCounterBuffer() atSampleIndex: sampleIndex withBarrier: YES];
+			[_mtlRenderEncoder sampleCountersInBuffer: mtlCounterBuffer atSampleIndex: sampleIndex withBarrier: YES];
 		}
 	} else if (_mtlComputeEncoder) {
 		if (mvkIsAnyFlagEnabled(samplingPoints, MVK_COUNTER_SAMPLING_AT_DISPATCH)) {
-			[_mtlComputeEncoder sampleCountersInBuffer: mvkQryPool->getMTLCounterBuffer() atSampleIndex: sampleIndex withBarrier: YES];
+			[_mtlComputeEncoder sampleCountersInBuffer: mtlCounterBuffer atSampleIndex: sampleIndex withBarrier: YES];
 		}
 	} else if (mvkIsAnyFlagEnabled(samplingPoints, MVK_COUNTER_SAMPLING_AT_BLIT)) {
-		[getMTLBlitEncoder(kMVKCommandUseRecordGPUCounterSample) sampleCountersInBuffer: mvkQryPool->getMTLCounterBuffer() atSampleIndex: sampleIndex withBarrier: YES];
+		[getMTLBlitEncoder(kMVKCommandUseRecordGPUCounterSample) sampleCountersInBuffer: mtlCounterBuffer atSampleIndex: sampleIndex withBarrier: YES];
 	}
 }
 
@@ -1293,9 +1295,10 @@ void MVKCommandEncoder::encodeTimestampStageCounterSamples() {
 			// We actually only need to use startOfEncoderSampleIndex, but apparently,
 			// and contradicting docs, Metal hits an unexpected validation error if
 			// endOfEncoderSampleIndex is left at MTLCounterDontSample.
-			sbAttDesc.startOfEncoderSampleIndex = tsQry.query;
-			sbAttDesc.endOfEncoderSampleIndex = tsQry.query;
-			sbAttDesc.sampleBuffer = tsQry.queryPool->getMTLCounterBuffer();
+			NSUInteger sampleIndex;
+			sbAttDesc.sampleBuffer = tsQry.queryPool->getMTLCounterBuffer(tsQry.query, sampleIndex);
+			sbAttDesc.startOfEncoderSampleIndex = sampleIndex;
+			sbAttDesc.endOfEncoderSampleIndex = sampleIndex;
 		}
 
 		auto* mtlEnc = [_mtlCmdBuffer blitCommandEncoderWithDescriptor: bpDesc];

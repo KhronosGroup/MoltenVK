@@ -523,7 +523,7 @@ protected:
 	bool hasMoreMultiviewPasses();
 	void beginNextMultiviewPass();
 	void encodeCommandsImpl(MVKCommand* command);
-	void encodeGPUCounterSample(MVKGPUCounterQueryPool* mvkQryPool, uint32_t sampleIndex, MVKCounterSamplingFlags samplingPoints);
+	void encodeGPUCounterSample(MVKGPUCounterQueryPool* mvkQryPool, uint32_t query, MVKCounterSamplingFlags samplingPoints);
 	void encodeTimestampStageCounterSamples();
 	id<MTLFence> getStageCountersMTLFence();
 	NSString* getMTLRenderCommandEncoderName(MVKCommandUse cmdUse);
