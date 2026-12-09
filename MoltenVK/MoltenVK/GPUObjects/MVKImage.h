@@ -151,6 +151,21 @@ protected:
 #pragma mark -
 #pragma mark MVKImage
 
+/**
+ * A sparse texture mapping: a region of tiles in one mip level and array layer of a sparse image,
+ * mapped onto consecutive 64 KiB blocks of a memory heap (or unmapped, when heap is nil).
+ * MVKQueue applies these through MTL4CommandQueue.
+ */
+typedef struct {
+	id<MTLHeap> heap;
+	MTLRegion region;
+	uint32_t level;
+	uint32_t slice;
+	NSUInteger heapOffset;
+	bool zero;		// An unmap on an image whose texture is ordinary (MVKImage::_sparseDense): zero what it covers instead.
+} MVKSparseTextureMapping;
+
+
 /** Represents a Vulkan image. */
 class MVKImage : public MVKVulkanAPIDeviceObject {
 
@@ -252,6 +267,24 @@ public:
 
 	/** Binds this resource to the specified offset within the specified memory allocation. */
 	virtual VkResult bindDeviceMemory2(const VkBindImageMemoryInfo* pBindInfo);
+
+	/** Returns the number of sparse blocks along each dimension of a mip level. */
+	VkExtent3D getSparseMipBlockCounts(uint32_t mipLevel);
+
+	/** Returns whether this is a sparse image, whose memory is bound with vkQueueBindSparse(). */
+	bool isSparse() const { return _isSparse; }
+
+	/** Populates the sparse memory requirements (vkGetImageSparseMemoryRequirements). */
+	void getSparseMemoryRequirements(uint32_t* pCount, VkSparseImageMemoryRequirements* pRequirements);
+
+	/** Appends the texture mappings of a sparse image memory bind. */
+	VkResult getSparseMappings(const VkSparseImageMemoryBind& bind, MVKSmallVector<MVKSparseTextureMapping, 8>& mappings);
+
+	/** Appends the texture mappings of an opaque sparse memory bind (a range of the image's sparse blocks). */
+	VkResult getSparseMappings(const VkSparseMemoryBind& bind, MVKSmallVector<MVKSparseTextureMapping, 8>& mappings);
+
+	/** The regions of the texture a zeroing mapping (MVKSparseTextureMapping::zero) covers: all of the mip tail's for its blocks. */
+	void getSparseZeroFills(const MVKSparseTextureMapping& mapping, MVKSmallVector<MVKTextureZeroFill, 8>& fills);
 
 	/** Applies the specified image memory barrier. */
 	void applyImageMemoryBarrier(MVKPipelineBarrier& barrier,
@@ -357,6 +390,7 @@ protected:
 	friend MVKImageView;
 
 	void propagateDebugName() override;
+	void initSparse(const VkImageCreateInfo* pCreateInfo);
 	void validateConfig(const VkImageCreateInfo* pCreateInfo, bool isAttachment);
 	VkSampleCountFlagBits validateSamples(const VkImageCreateInfo* pCreateInfo, bool isAttachment);
 	uint32_t validateMipLevels(const VkImageCreateInfo* pCreateInfo, bool isAttachment);
@@ -400,6 +434,27 @@ protected:
 	bool _hasMutableFormat;
 	bool _shouldSupportAtomics;
 	bool _isLinearForAtomics;
+	bool _isSparse = false;
+	// A sparse image whose mip tail Metal's placement sparse textures would lose (MVKDevice::sparseTailHolds()):
+	// an ordinary texture, laid out and bound as a sparse one, whose binds change nothing in Metal.
+	bool _sparseDense = false;
+	// A sparse image without sparse residency that Metal can't make a placement sparse texture of (1D, multisampled,
+	// stencil and 3D depth images): an ordinary texture, which opaque binds don't change.
+	bool _sparseOpaqueDense = false;
+	bool _isSparseResidency = false;
+	// Sparse layout: each array layer holds the blocks of its mips below the tail, mip by mip in
+	// row-major tile order, then its mip tail.
+	VkExtent3D _sparseGranularity = {};
+	uint32_t _sparseMipTailFirstLod = 0;
+	uint32_t _sparseMipTailBlocks = 0;
+	uint32_t _sparseLayerBlocks = 0;
+	MVKSmallVector<uint32_t, 16> _sparseMipFirstBlock;
+	// A 3D image's mip tail of more than one block: Metal keeps what is written to it only when its tiles are
+	// consecutive tiles of one heap, mapped together. The tail is then mapped onto a heap of the image's own,
+	// whole while any of its blocks is bound (_sparseTailBound), and its contents stay there across binds.
+	id<MTLHeap> _sparseTailHeap = nil;
+	MVKSmallVector<bool, 8> _sparseTailBound;
+	std::mutex _sparseTailLock;
 	bool _is2DViewOn3DImageCompatible = false;
 	bool _isBlockTexelViewCompatible = false;
 };

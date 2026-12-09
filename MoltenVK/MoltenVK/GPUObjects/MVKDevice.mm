@@ -1588,6 +1588,17 @@ VkResult MVKPhysicalDevice::getImageFormatProperties(VkFormat format,
 	const auto placementHeapFlags = VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT |
 	                                VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
 	                                VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+	// Sparse images have optimal tiling and a single plane. Sparse residency needs a placement sparse texture: 2D or 3D,
+	// single-sampled. Images bound only as a whole are ordinary textures where Metal can't make a sparse one.
+	const auto sparseFlags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+	const auto sparseResidencyFlags = VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+	if (mvkIsAnyFlagEnabled(flags, sparseFlags) &&
+		( !_supportsSparseResources || tiling != VK_IMAGE_TILING_OPTIMAL || _pixelFormats.getChromaSubsamplingPlaneCount(format) > 0 )) {
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	}
+	if (mvkIsAnyFlagEnabled(flags, sparseResidencyFlags) && !getSparseImageGranularity(format, type).width) {
+		return VK_ERROR_FORMAT_NOT_SUPPORTED;
+	}
 	if (!_metalFeatures.placementHeaps && mvkIsAnyFlagEnabled(flags, placementHeapFlags)) {
 		return VK_ERROR_FORMAT_NOT_SUPPORTED;
 	}
@@ -1742,7 +1753,7 @@ VkResult MVKPhysicalDevice::getImageFormatProperties(VkFormat format,
 	pImageFormatProperties->maxExtent = maxExt;
 	pImageFormatProperties->maxMipLevels = maxLevels;
 	pImageFormatProperties->maxArrayLayers = maxLayers;
-	pImageFormatProperties->sampleCounts = sampleCounts;
+	pImageFormatProperties->sampleCounts = mvkIsAnyFlagEnabled(flags, sparseResidencyFlags) ? VK_SAMPLE_COUNT_1_BIT : sampleCounts;
 	pImageFormatProperties->maxResourceSize = kMVKUndefinedLargeUInt64;
 
 	return VK_SUCCESS;
@@ -2242,24 +2253,26 @@ MVKArrayRef<MVKQueueFamily*> MVKPhysicalDevice::getQueueFamilies() {
 		qfProps.queueCount = kMVKQueueCountPerQueueFamily;
 		qfProps.timestampValidBits = 64;
 		qfProps.minImageTransferGranularity = { 1, 1, 1};
+		// Every queue can map sparse resources, through its own MTL4CommandQueue.
+		VkQueueFlags sparseFlag = _supportsSparseResources ? VK_QUEUE_SPARSE_BINDING_BIT : 0;
 
 		// General-purpose queue family
-		qfProps.queueFlags = (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT);
+		qfProps.queueFlags = (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT) | sparseFlag;
 		_queueFamilies.push_back(new MVKQueueFamily(this, qfIdx++, &qfProps));
 
 		// Single queue semaphore requires using a single queue for everything
 		// So don't allow anyone to have more than one
 		if (_vkSemaphoreStyle != MVKSemaphoreStyleSingleQueue) {
 			// Dedicated graphics queue family...or another general-purpose queue family.
-			if (specialize) { qfProps.queueFlags = (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT); }
+			if (specialize) { qfProps.queueFlags = (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT) | sparseFlag; }
 			_queueFamilies.push_back(new MVKQueueFamily(this, qfIdx++, &qfProps));
 
 			// Dedicated compute queue family...or another general-purpose queue family.
-			if (specialize) { qfProps.queueFlags = (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT); }
+			if (specialize) { qfProps.queueFlags = (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT) | sparseFlag; }
 			_queueFamilies.push_back(new MVKQueueFamily(this, qfIdx++, &qfProps));
 
 			// Dedicated transfer queue family...or another general-purpose queue family.
-			if (specialize) { qfProps.queueFlags = VK_QUEUE_TRANSFER_BIT; }
+			if (specialize) { qfProps.queueFlags = VK_QUEUE_TRANSFER_BIT | sparseFlag; }
 			_queueFamilies.push_back(new MVKQueueFamily(this, qfIdx++, &qfProps));
 		}
 
@@ -2787,6 +2800,80 @@ void MVKPhysicalDevice::initMetalFeatures() {
 	_metalFeatures.renderWithoutAttachments = true;
 }
 
+// Sparse resources are Metal 4 placement sparse buffers and textures, whose 64 KiB pages a MTL4CommandQueue maps
+// onto placement heaps (macOS 26, Apple GPUs). The heaps reach command buffers through the device's residency set,
+// which is made where Metal argument buffers are used.
+void MVKPhysicalDevice::initSparseResources() {
+	_supportsSparseResources = false;
+#if MVK_XCODE_26 && MVK_MACOS
+	if (mvkOSVersionIsAtLeast(26.0) && _gpuCapabilities.isAppleGPU && _metalFeatures.placementHeaps &&
+		_metalFeatures.residencySets && _isUsingMetalArgumentBuffers &&
+		[_mtlDevice respondsToSelector: @selector(newMTL4CommandQueueWithDescriptor:error:)] &&
+		[_mtlDevice sparseTileSizeInBytesForSparsePageSize: MTLSparsePageSize64] == kSparseBlockSize) {
+		_supportsSparseResources = true;
+	}
+#endif
+}
+
+// The Vulkan standard sparse block shapes (64 KiB) by texel block size, in blocks.
+static VkExtent3D mvkStandardSparseBlockShape2D(uint32_t bytesPerBlock) {
+	switch (bytesPerBlock) {
+		case 1:  return { 256, 256, 1 };
+		case 2:  return { 256, 128, 1 };
+		case 4:  return { 128, 128, 1 };
+		case 8:  return { 128,  64, 1 };
+		case 16: return {  64,  64, 1 };
+		default: return { 0, 0, 0 };
+	}
+}
+
+VkExtent3D MVKPhysicalDevice::getSparseImageGranularity(VkFormat format, VkImageType type) {
+#if MVK_XCODE_26 && MVK_MACOS
+	if (_supportsSparseResources && (type == VK_IMAGE_TYPE_2D || type == VK_IMAGE_TYPE_3D)) {
+		MTLPixelFormat mtlFormat = _pixelFormats.getMTLPixelFormat(format);
+		if (mtlFormat == MTLPixelFormatInvalid || _pixelFormats.isStencilFormat(mtlFormat)) { return { 0, 0, 0 }; }
+		// Metal's 4:2:2 formats have neither mipmaps nor array layers, which sparse images of them may have.
+		if (_pixelFormats.getChromaSubsamplingPlaneCount(format) > 0) { return { 0, 0, 0 }; }
+		// Depth formats are 2D-only in Metal.
+		if (type == VK_IMAGE_TYPE_3D && _pixelFormats.isDepthFormat(mtlFormat)) { return { 0, 0, 0 }; }
+		MTLSize tile = [_mtlDevice sparseTileSizeWithTextureType: type == VK_IMAGE_TYPE_3D ? MTLTextureType3D : MTLTextureType2D
+													 pixelFormat: mtlFormat
+													 sampleCount: 1
+												  sparsePageSize: MTLSparsePageSize64];
+		return { (uint32_t)tile.width, (uint32_t)tile.height, (uint32_t)tile.depth };
+	}
+#endif
+	return { 0, 0, 0 };
+}
+
+void MVKPhysicalDevice::getSparseImageFormatProperties(VkFormat format, VkImageType type, VkSampleCountFlagBits samples,
+													   VkImageUsageFlags usage, VkImageTiling tiling,
+													   uint32_t* pPropertyCount, VkSparseImageFormatProperties* pProperties) {
+	VkExtent3D granularity = getSparseImageGranularity(format, type);
+	if (samples != VK_SAMPLE_COUNT_1_BIT || tiling != VK_IMAGE_TILING_OPTIMAL || !granularity.width) {
+		*pPropertyCount = 0;
+		return;
+	}
+	if ( !pProperties ) {
+		*pPropertyCount = 1;
+		return;
+	}
+	if (*pPropertyCount == 0) { return; }
+	*pPropertyCount = 1;
+
+	MTLPixelFormat mtlFormat = _pixelFormats.getMTLPixelFormat(format);
+	VkExtent2D blockTexels = _pixelFormats.getBlockTexelSize(format);
+	VkExtent3D standard = mvkStandardSparseBlockShape2D(_pixelFormats.getBytesPerBlock(format));
+	// Metal's 3D tiles are one slice deep, unlike the Vulkan standard 3D block shapes.
+	bool isStandard = type == VK_IMAGE_TYPE_2D && granularity.width == standard.width * blockTexels.width &&
+					  granularity.height == standard.height * blockTexels.height && granularity.depth == 1;
+
+	pProperties->aspectMask = _pixelFormats.isDepthFormat(mtlFormat) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+	pProperties->imageGranularity = granularity;
+	// Each array layer has its own mip tail.
+	pProperties->flags = isStandard ? 0 : VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT;
+}
+
 bool MVKPhysicalDevice::isTier2MetalArgumentBuffers() {
 	return _isUsingMetalArgumentBuffers && (_metalFeatures.argumentBuffersTier >= MTLArgumentBuffersTier2);
 }
@@ -2794,6 +2881,7 @@ bool MVKPhysicalDevice::isTier2MetalArgumentBuffers() {
 // Initializes the physical device features of this instance.
 void MVKPhysicalDevice::initFeatures() {
 	mvkClear(&_features);	// Start with everything cleared
+	initSparseResources();
 
     _features.robustBufferAccess = true; // NOTE: Required by spec, not fully supported by non-Apple GPUs.
     _features.fullDrawIndexUint32 = true;
@@ -2808,6 +2896,18 @@ void MVKPhysicalDevice::initFeatures() {
     _features.samplerAnisotropy = true;
     _features.shaderImageGatherExtended = true;
     _features.shaderStorageImageExtendedFormats = true;
+
+	// Sparse resources (see initSparseResources()). Metal's 2D sparse tiles have the Vulkan standard
+	// block shapes; its 3D tiles are one slice deep (nonstandard), and multisampled sparse textures
+	// are not supported. Reading residency in shaders (shaderResourceResidency) needs SPIRV-Cross to
+	// emit MSL's sparse_sample() and friends, which it does not yet.
+	_features.sparseBinding = _supportsSparseResources;
+	_features.sparseResidencyBuffer = _supportsSparseResources;
+	_features.sparseResidencyImage2D = _supportsSparseResources;
+	_features.sparseResidencyImage3D = _supportsSparseResources;
+	// Metal keeps the caches of the virtual addresses that share a heap page coherent only from one MTLCommandBuffer to
+	// the next: within one, a write through one sparse resource is not seen through another mapped onto the same memory.
+	_features.sparseResidencyAliased = false;
     _features.shaderStorageImageReadWithoutFormat = true;
     _features.shaderStorageImageWriteWithoutFormat = true;
     _features.shaderUniformBufferArrayDynamicIndexing = true;
@@ -3143,7 +3243,14 @@ void MVKPhysicalDevice::initLimits() {
 
     // Unsupported features - set to zeros generally
 
-    _properties.limits.sparseAddressSpaceSize = 0;
+    _properties.limits.sparseAddressSpaceSize = _supportsSparseResources ? (1ull << 40) : 0;
+	_properties.sparseProperties.residencyStandard2DBlockShape = _supportsSparseResources;
+	_properties.sparseProperties.residencyStandard2DMultisampleBlockShape = false;
+	_properties.sparseProperties.residencyStandard3DBlockShape = false;
+	_properties.sparseProperties.residencyAlignedMipSize = false;	// Metal packs the small mips into a tail.
+	// Unmapped tiles read 0 and drop writes only from one MTLCommandBuffer to the next: within one, a write to an
+	// unmapped tile is read back.
+	_properties.sparseProperties.residencyNonResidentStrict = false;
 
     _properties.limits.maxGeometryShaderInvocations = 0;
     _properties.limits.maxGeometryInputComponents = 0;
@@ -4953,6 +5060,186 @@ id<MTLSamplerState> MVKDevice::getDefaultMTLSamplerState() {
 	return _defaultMTLSamplerState;
 }
 
+// Metal keeps nothing in some mips of the tail of some placement sparse textures (some block-compressed and 3D shapes).
+// The test: a texture of the shape, its tail mapped along x onto a heap of its own (as getSparseMappings() maps a tail's
+// blocks), each tail mip filled with its own byte by a copy and copied back.
+bool MVKDevice::sparseTailHolds(id<MTLTexture> texture) {
+#if MVK_XCODE_26 && MVK_MACOS
+	if ( !texture || texture.sampleCount > 1 ) { return true; }
+	char key[160];
+	snprintf(key, sizeof(key), "%lu/%lu/%lux%lux%lu/%lu/%lx", (unsigned long)texture.pixelFormat, (unsigned long)texture.textureType,
+			 (unsigned long)texture.width, (unsigned long)texture.height, (unsigned long)texture.depth,
+			 (unsigned long)texture.mipmapLevelCount, (unsigned long)texture.usage);
+	std::lock_guard<std::mutex> lock(_sparseTailLock);
+	auto found = _sparseTailHolds.find(key);
+	if (found != _sparseTailHolds.end()) { return found->second; }
+
+	bool holds = true;
+	@autoreleasepool {
+		id<MTLDevice> device = _physicalDevice->getMTLDevice();
+		MVKPixelFormats* pixFmts = (&_physicalDevice->_pixelFormats);
+		uint32_t blockBytes = pixFmts->getBytesPerBlock(texture.pixelFormat);
+		VkExtent2D blockTexels = pixFmts->getBlockTexelSize(texture.pixelFormat);
+		MTLTextureDescriptor* desc = [[MTLTextureDescriptor new] autorelease];
+		desc.textureType = texture.textureType;
+		desc.pixelFormat = texture.pixelFormat;
+		desc.width = texture.width;
+		desc.height = texture.height;
+		desc.depth = texture.depth;
+		desc.mipmapLevelCount = texture.mipmapLevelCount;
+		desc.arrayLength = 1;
+		desc.usage = texture.usage;
+		desc.storageMode = MTLStorageModePrivate;
+		desc.placementSparsePageSize = MTLSparsePageSize64;
+		id<MTLTexture> probe = blockBytes && blockTexels.width && blockTexels.height ? [[device newTextureWithDescriptor: desc] autorelease] : nil;
+		NSUInteger first = probe.firstMipmapInTail, mips = probe.mipmapLevelCount, tailBytes = probe.tailSizeInBytes;
+		NSUInteger page = [device sparseTileSizeInBytesForSparsePageSize: MTLSparsePageSize64];
+		if (probe && first < mips && tailBytes && page) {
+			NSUInteger pages = (tailBytes + page - 1) / page;
+			MTLHeapDescriptor* heapDesc = [[MTLHeapDescriptor new] autorelease];
+			heapDesc.type = MTLHeapTypePlacement;
+			heapDesc.storageMode = MTLStorageModePrivate;
+			heapDesc.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+			heapDesc.size = pages * page;
+			id<MTLHeap> heap = [[device newHeapWithDescriptor: heapDesc] autorelease];
+			id<MTLResidencySet> set = heap ? [[device newResidencySetWithDescriptor: [[MTLResidencySetDescriptor new] autorelease] error: nil] autorelease] : nil;
+			id<MTL4CommandQueue> mapper = set ? [[device newMTL4CommandQueueWithDescriptor: [[MTL4CommandQueueDescriptor new] autorelease] error: nil] autorelease] : nil;
+			id<MTLCommandQueue> queue = mapper ? [[device newCommandQueue] autorelease] : nil;
+			id<MTLSharedEvent> mapped = queue ? [[device newSharedEvent] autorelease] : nil;
+			// Each tail mip's blocks, one after the other.
+			NSUInteger offsets[32] = {}, rows[32] = {}, images[32] = {}, total = 0;
+			for (NSUInteger m = first; m < mips && m < 32; m++) {
+				NSUInteger w = std::max<NSUInteger>(1, desc.width >> m), h = std::max<NSUInteger>(1, desc.height >> m);
+				NSUInteger d = desc.textureType == MTLTextureType3D ? std::max<NSUInteger>(1, desc.depth >> m) : 1;
+				rows[m] = (w + blockTexels.width - 1) / blockTexels.width * blockBytes;
+				images[m] = (h + blockTexels.height - 1) / blockTexels.height * rows[m];
+				offsets[m] = total;
+				total += images[m] * d;
+			}
+			id<MTLBuffer> upload = mapped ? [[device newBufferWithLength: total options: MTLResourceStorageModeShared] autorelease] : nil;
+			id<MTLBuffer> readback = upload ? [[device newBufferWithLength: total options: MTLResourceStorageModeShared] autorelease] : nil;
+			if (readback) {
+				[set addAllocation: heap];
+				[set commit];
+				MTL4UpdateSparseTextureMappingOperation op = {};
+				op.mode = MTLSparseTextureMappingModeMap;
+				op.textureRegion = MTLRegionMake3D(0, 0, 0, pages, 1, 1);
+				op.textureLevel = first;
+				op.textureSlice = 0;
+				op.heapOffset = 0;
+				[mapper updateTextureMappings: probe heap: heap operations: &op count: 1];
+				[mapper signalEvent: mapped value: 1];
+				id<MTLCommandBuffer> cmdBuff = [queue commandBuffer];
+				[cmdBuff useResidencySet: set];
+				[cmdBuff encodeWaitForEvent: mapped value: 1];
+				for (int pass = 0; pass < 2; pass++) {
+					id<MTLBlitCommandEncoder> blit = [cmdBuff blitCommandEncoder];
+					for (NSUInteger m = first; m < mips && m < 32; m++) {
+						NSUInteger w = std::max<NSUInteger>(1, desc.width >> m), h = std::max<NSUInteger>(1, desc.height >> m);
+						NSUInteger d = desc.textureType == MTLTextureType3D ? std::max<NSUInteger>(1, desc.depth >> m) : 1;
+						if ( !pass ) {
+							memset((char*)upload.contents + offsets[m], 0x40 + (int)m, images[m] * d);
+							[blit copyFromBuffer: upload sourceOffset: offsets[m] sourceBytesPerRow: rows[m] sourceBytesPerImage: images[m]
+									  sourceSize: MTLSizeMake(w, h, d) toTexture: probe destinationSlice: 0 destinationLevel: m
+							   destinationOrigin: MTLOriginMake(0, 0, 0)];
+						} else {
+							[blit copyFromTexture: probe sourceSlice: 0 sourceLevel: m sourceOrigin: MTLOriginMake(0, 0, 0)
+									   sourceSize: MTLSizeMake(w, h, d) toBuffer: readback destinationOffset: offsets[m]
+						   destinationBytesPerRow: rows[m] destinationBytesPerImage: images[m]];
+						}
+					}
+					[blit endEncoding];
+				}
+				[cmdBuff commit];
+				[cmdBuff waitUntilCompleted];
+				if (cmdBuff.status == MTLCommandBufferStatusCompleted) {
+					const unsigned char* bytes = (const unsigned char*)readback.contents;
+					for (NSUInteger m = first; m < mips && m < 32 && holds; m++) {
+						NSUInteger d = desc.textureType == MTLTextureType3D ? std::max<NSUInteger>(1, desc.depth >> m) : 1;
+						for (NSUInteger i = 0; i < images[m] * d; i++) {
+							if (bytes[offsets[m] + i] != (unsigned char)(0x40 + m)) { holds = false; break; }
+						}
+					}
+				}
+			}
+		}
+	}
+	if ( !holds ) {
+		MVKLogInfo("A placement sparse texture of %s %lux%lux%lu loses mips of its tail: images of that shape are ordinary textures.",
+				   (&_physicalDevice->_pixelFormats)->getName(texture.pixelFormat), (unsigned long)texture.width, (unsigned long)texture.height,
+				   (unsigned long)texture.depth);
+	}
+	_sparseTailHolds.emplace(key, holds);
+	return holds;
+#else
+	return true;
+#endif
+}
+
+static constexpr NSUInteger kMVKZeroFillBufferCap = 4 * MEBI;
+
+id<MTLBuffer> MVKDevice::newZeroMTLBuffer(MVKArrayRef<const MVKTextureZeroFill> fills) {
+	NSUInteger length = 16, minLength = 16;
+	for (const auto& fill : fills) {
+		length = std::max<NSUInteger>(length, fill.bytesPerImage * std::max<NSUInteger>(fill.size.depth, 1));
+		minLength = std::max<NSUInteger>(minLength, fill.bytesPerRow);
+	}
+	length = std::max(minLength, std::min(length, kMVKZeroFillBufferCap));
+	id<MTLBuffer> zeros = [_physicalDevice->getMTLDevice() newBufferWithLength: length options: MTLResourceStorageModeShared];	// retained
+	if (zeros) { memset(zeros.contents, 0, length); }
+	return zeros;
+}
+
+void MVKDevice::encodeZeroFills(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture, MVKArrayRef<const MVKTextureZeroFill> fills, id<MTLBuffer> zeros) {
+	NSUInteger zerosLength = zeros.length;
+	for (const auto& fill : fills) {
+		if ( !fill.size.width || !fill.size.height || !fill.size.depth || !fill.bytesPerRow ) { continue; }
+		if (fill.bytesPerImage * fill.size.depth <= zerosLength) {
+			[blit copyFromBuffer: zeros sourceOffset: 0 sourceBytesPerRow: fill.bytesPerRow sourceBytesPerImage: fill.bytesPerImage
+					  sourceSize: fill.size toTexture: texture destinationSlice: fill.slice destinationLevel: fill.level
+			   destinationOrigin: fill.origin];
+			continue;
+		}
+		// Larger than the buffer: copy each depth slice in bands of whole block rows.
+		NSUInteger blockHeight = std::max<NSUInteger>(fill.blockHeight, 1);
+		NSUInteger bandRows = std::max<NSUInteger>(zerosLength / fill.bytesPerRow, 1);
+		NSUInteger bandTexels = bandRows * blockHeight;
+		for (NSUInteger z = 0; z < fill.size.depth; z++) {
+			for (NSUInteger y = 0; y < fill.size.height; y += bandTexels) {
+				NSUInteger height = std::min(bandTexels, fill.size.height - y);
+				NSUInteger rows = mvkCeilingDivide(height, blockHeight);
+				[blit copyFromBuffer: zeros sourceOffset: 0 sourceBytesPerRow: fill.bytesPerRow
+				 sourceBytesPerImage: rows * fill.bytesPerRow sourceSize: MTLSizeMake(fill.size.width, height, 1)
+						   toTexture: texture destinationSlice: fill.slice destinationLevel: fill.level
+				   destinationOrigin: MTLOriginMake(fill.origin.x, fill.origin.y + y, fill.origin.z + z)];
+			}
+		}
+	}
+}
+
+void MVKDevice::zeroTexture(id<MTLTexture> texture, MVKArrayRef<const MVKTextureZeroFill> fills) {
+	if ( !texture || !fills.size() ) { return; }
+	@autoreleasepool {
+		id<MTLCommandQueue> queue;
+		{
+			lock_guard<mutex> lock(_zeroFillMTLQueueLock);
+			if ( !_zeroFillMTLQueue ) {
+				_zeroFillMTLQueue = [_physicalDevice->getMTLDevice() newCommandQueue];	// retained
+				_zeroFillMTLQueue.label = @"MoltenVK sparse zero fill";
+			}
+			queue = _zeroFillMTLQueue;
+		}
+		id<MTLBuffer> zeros = [newZeroMTLBuffer(fills) autorelease];
+		id<MTLCommandBuffer> cmdBuff = (zeros && queue) ? [queue commandBuffer] : nil;
+		if ( !cmdBuff ) { return; }
+		id<MTLBlitCommandEncoder> blit = [cmdBuff blitCommandEncoder];
+		encodeZeroFills(blit, texture, fills, zeros);
+		[blit endEncoding];
+		[cmdBuff commit];
+		[cmdBuff waitUntilCompleted];
+	}
+}
+
 id<MTLBuffer> MVKDevice::getDummyBlitMTLBuffer() {
 	if ( !_dummyBlitMTLBuffer ) {
 
@@ -5601,6 +5888,7 @@ MVKDevice::~MVKDevice() {
 #endif
 	[_defaultMTLSamplerState release];
 	[_dummyBlitMTLBuffer release];
+	[_zeroFillMTLQueue release];
 
 	stopAutoGPUCapture(MVK_CONFIG_AUTO_GPU_CAPTURE_SCOPE_DEVICE);
 

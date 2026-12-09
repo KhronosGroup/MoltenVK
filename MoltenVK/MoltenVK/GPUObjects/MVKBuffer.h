@@ -23,6 +23,13 @@
 
 class MVKCommandEncoder;
 
+/** A mapping of blocks of a sparse buffer's texel buffer view's texture, to apply with the buffer's own. */
+struct MVKSparseTexelViewMapping {
+	id<MTLTexture> texture;	// retained
+	id<MTLHeap> heap;		// retained; nil to unmap
+	NSRange blocks;			// of the texture
+	NSUInteger heapOffset;	// in blocks
+};
 
 #pragma mark MVKBuffer
 
@@ -76,6 +83,20 @@ public:
 	/** Returns the GPU address for this MTLBuffer, respecting its offset. */
 	uint64_t getMTLBufferGPUAddress();
 
+	/** Returns whether this is a sparse buffer, whose memory is bound with vkQueueBindSparse(). */
+	bool isSparse() const { return _isSparse; }
+
+	/**
+	 * For a sparse buffer, records that its blocks are now mapped onto the heap from the heap offset (in blocks), or
+	 * unmapped if the heap is nil, and adds the same mapping of the textures of its texel buffer views to the mappings.
+	 * Called in queue order, where the buffer's own mapping is applied.
+	 */
+	void updateSparseBlocks(NSRange blocks, id<MTLHeap> heap, NSUInteger heapOffset,
+							MVKSmallVector<MVKSparseTexelViewMapping, 4>& viewMappings);
+
+	/** Whether a write to this buffer may need flushing before it can be read through one of its texel buffer views. */
+	bool hasSparseTexelViews() const { return _sparseTexelViewCount.load(std::memory_order_relaxed) > 0; }
+
 #pragma mark Construction
 	
 	MVKBuffer(MVKDevice* device, const VkBufferCreateInfo* pCreateInfo);
@@ -91,11 +112,28 @@ protected:
 	bool needsHostReadSync(MVKPipelineBarrier& barrier);
     bool overlaps(VkDeviceSize offset, VkDeviceSize size, VkDeviceSize &overlapOffset, VkDeviceSize &overlapSize);
 	void initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes);
+	void initSparse();
 	void detachMemory();
+
+	friend class MVKBufferView;
+	id<MTLTexture> newSparseTexelView(MTLTextureDescriptor* mtlTexDesc, NSUInteger offset, NSUInteger byteCount);
+	void removeSparseTexelView(id<MTLTexture> texture);
 
 	VkBufferUsageFlags2 _usage;
 	id<MTLBuffer> _mtlBuffer = nil;
+	// A sparse buffer's blocks' heaps (retained) and offsets in them, and the textures of its texel buffer views,
+	// which are mapped onto the same memory: Metal can't make a texture of a sparse buffer.
+	MVKSmallVector<std::pair<id<MTLHeap>, NSUInteger>> _sparseBlocks;
+	struct SparseTexelView {
+		id<MTLTexture> texture;	// retained
+		NSUInteger firstBlock;
+		NSUInteger blockCount;
+	};
+	MVKSmallVector<SparseTexelView, 1> _sparseTexelViews;
+	std::atomic<uint32_t> _sparseTexelViewCount = 0;
+	std::mutex _sparseLock;
     std::mutex _lock;
+	bool _isSparse = false;
 };
 
 
@@ -138,5 +176,6 @@ protected:
 	NSUInteger _mtlBytesPerRow;
 	VkExtent2D _textureSize;
 	std::mutex _lock;
+	bool _isSparseView = false;		// Its texture is mapped like the sparse buffer's blocks, and it retains the buffer
 };
 

@@ -102,6 +102,9 @@ public:
 	/** Block the current thread until this queue is idle. */
 	VkResult waitIdle(MVKCommandUse cmdUse);
 
+	/** Binds sparse resource memory (vkQueueBindSparse). */
+	VkResult bindSparse(uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence);
+
 #pragma mark Metal
 
 	/** Returns the Metal queue underlying this queue. */
@@ -135,6 +138,7 @@ protected:
 	friend class MVKQueueSubmission;
 	friend class MVKQueueCommandBufferSubmission;
 	friend class MVKQueuePresentSurfaceSubmission;
+	friend class MVKQueueSparseBindSubmission;
 
 	void propagateDebugName() override;
 	void initName();
@@ -164,6 +168,32 @@ protected:
 	float _priority;
 	VkQueueGlobalPriority _globalPriority;
 	uint32_t _index;
+
+	// Sparse mappings are applied on an MTL4CommandQueue. Every MTLCommandBuffer of this queue
+	// waits for the mappings made before it was created, signalled on this event.
+	id _mtl4Queue = nil;	// id<MTL4CommandQueue>
+	id<MTLSharedEvent> _sparseMappingEvent = nil;
+	uint64_t _sparseMappingEventValue = 0;	// Last value used, by sparse bind submissions only
+	std::atomic<uint64_t> _sparseMappingsDoneValue = 0;
+	bool ensureSparseMappingQueue();
+
+	// A write to a sparse buffer is seen through its texel buffer views' textures (other virtual addresses of the same
+	// memory) only once a MTLSharedEvent orders a later MTLCommandBuffer after the writing one: within one, or with
+	// the next only in queue order, they read what was there before. Used on the submission thread only.
+	id<MTLSharedEvent> _sparseAliasEvent = nil;
+	uint64_t _sparseAliasEventValue = 0;
+	std::atomic<uint64_t> _sparseAliasSignaledValue = 0;	// Waited for by every later MTLCommandBuffer
+	bool _sparseAliasWritePending = false;
+
+public:
+	/** Notes a write to a sparse buffer with texel buffer views, in the MTLCommandBuffer being encoded. */
+	void noteSparseAliasWrite() { _sparseAliasWritePending = true; }
+
+	/** Whether the active MTLCommandBuffer wrote a sparse buffer that is read through other virtual addresses too. */
+	bool hasSparseAliasWritePending() const { return _sparseAliasWritePending; }
+
+	/** If a sparse buffer with texel buffer views was written, signals that in the MTLCommandBuffer about to be committed. */
+	void encodeSparseAliasSignal(id<MTLCommandBuffer> mtlCmdBuff);
 };
 
 
@@ -261,6 +291,7 @@ public:
 
 protected:
 	friend MVKCommandBuffer;
+	friend class MVKCommandEncoder;
 
 	id<MTLCommandBuffer> getActiveMTLCommandBuffer();
 	void setActiveMTLCommandBuffer(id<MTLCommandBuffer> mtlCmdBuff);
@@ -299,6 +330,47 @@ protected:
 	void submitCommandBuffers() override;
 
 	MVKSmallVector<MVKCommandBufferSubmitInfo, N> _cmdBuffers;
+};
+
+
+#pragma mark -
+#pragma mark MVKQueueSparseBindSubmission
+
+/**
+ * Binds sparse resource memory. Waits on the semaphores in a MTLCommandBuffer that then signals the
+ * queue's sparse mapping event, which the MTL4CommandQueue waits on before applying the mappings and
+ * signalling the event again. The semaphores and fence are signalled after that, by a MTLCommandBuffer
+ * that waits for the mappings like every later MTLCommandBuffer of the queue.
+ */
+class MVKQueueSparseBindSubmission : public MVKQueueCommandBufferSubmission {
+
+public:
+	MVKQueueSparseBindSubmission(MVKQueue* queue, const VkBindSparseInfo* pBindInfo, VkFence fence);
+
+	~MVKQueueSparseBindSubmission() override;
+
+protected:
+	void submitCommandBuffers() override;
+
+	struct BufferMapping {
+		MVKBuffer* mvkBuffer;
+		id<MTLBuffer> buffer;	// retained
+		id<MTLHeap> heap;		// retained; nil to unmap
+		NSRange blocks;
+		NSUInteger heapOffset;
+	};
+	struct TextureMapping {
+		id<MTLTexture> texture;	// retained
+		MVKSparseTextureMapping mapping;	// heap retained
+	};
+	MVKSmallVector<BufferMapping, 4> _bufferMappings;
+	MVKSmallVector<TextureMapping, 8> _textureMappings;
+	// Unmaps on sparse images whose textures are ordinary (MVKImage::_sparseDense): the regions they zero.
+	struct ZeroFills {
+		id<MTLTexture> texture;	// retained
+		MVKSmallVector<MVKTextureZeroFill, 4> fills;
+	};
+	MVKSmallVector<ZeroFills, 2> _zeroFills;
 };
 
 

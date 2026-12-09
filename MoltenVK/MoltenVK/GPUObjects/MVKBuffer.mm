@@ -42,6 +42,15 @@ void MVKBuffer::propagateDebugName() {
 #pragma mark Resource memory
 
 VkResult MVKBuffer::getMemoryRequirements(VkMemoryRequirements* pMemoryRequirements) {
+	if (_isSparse) {
+		// Bound in sparse blocks from private (heap-backed) memory.
+		VkDeviceSize block = MVKPhysicalDevice::kSparseBlockSize;
+		pMemoryRequirements->size = mvkAlignByteCount(getByteCount(), block);
+		pMemoryRequirements->alignment = block;
+		pMemoryRequirements->memoryTypeBits = getPhysicalDevice()->getPrivateMemoryTypes();
+		mvkDisableFlags(pMemoryRequirements->memoryTypeBits, getPhysicalDevice()->getLazilyAllocatedMemoryTypes());
+		return VK_SUCCESS;
+	}
 	if (getMetalFeatures().placementHeaps) {
 		MTLSizeAndAlign sizeAndAlign = [getMTLDevice() heapBufferSizeAndAlignWithLength: getByteCount() 
 																				options: MTLResourceStorageModePrivate];
@@ -76,6 +85,7 @@ VkResult MVKBuffer::getMemoryRequirements(VkMemoryRequirements2* pMemoryRequirem
 }
 
 VkResult MVKBuffer::bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize memOffset) {
+	if (_isSparse) { return reportError(VK_ERROR_VALIDATION_FAILED_EXT, "vkBindBufferMemory(): Sparse buffers are bound with vkQueueBindSparse()."); }
 	if (_deviceMemory) { MVKDeviceMemory::removeBuffer(&_deviceMemory, this); }
 	MVKResource::bindDeviceMemory(mvkMem, memOffset);
 
@@ -200,7 +210,140 @@ MVKBuffer::MVKBuffer(MVKDevice* device, const VkBufferCreateInfo* pCreateInfo) :
 				break;
 		}
 	}
+
+	if (mvkIsAnyFlagEnabled(pCreateInfo->flags, VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) { initSparse(); }
 }
+
+// A placement sparse MTLBuffer, which vkQueueBindSparse() maps onto memory heaps in 64 KiB blocks.
+// Unmapped blocks read zero and drop writes.
+void MVKBuffer::initSparse() {
+	if ( !getPhysicalDevice()->supportsSparseResources() ) {
+		setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateBuffer(): Sparse buffers are not supported on this device."));
+		return;
+	}
+	_isSparse = true;
+#if MVK_XCODE_26 && MVK_MACOS
+	_mtlBuffer = [getMTLDevice() newBufferWithLength: mvkAlignByteCount(getByteCount(), MVKPhysicalDevice::kSparseBlockSize)
+											 options: MTLResourceStorageModePrivate
+							 placementSparsePageSize: MTLSparsePageSize64];	// retained
+#endif
+	if ( !_mtlBuffer ) {
+		setConfigurationResult(reportError(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkCreateBuffer(): Could not create a sparse buffer of %llu bytes.", getByteCount()));
+		return;
+	}
+	_device->makeResident(_mtlBuffer);
+	_device->getLiveResources().add(_mtlBuffer);
+	_sparseBlocks.resize(_mtlBuffer.length / MVKPhysicalDevice::kSparseBlockSize, { nil, 0 });
+}
+
+void MVKBuffer::updateSparseBlocks(NSRange blocks, id<MTLHeap> heap, NSUInteger heapOffset,
+								   MVKSmallVector<MVKSparseTexelViewMapping, 4>& viewMappings) {
+	lock_guard<mutex> lock(_sparseLock);
+	NSUInteger end = std::min(NSMaxRange(blocks), (NSUInteger)_sparseBlocks.size());
+	for (NSUInteger b = blocks.location; b < end; b++) {
+		auto& block = _sparseBlocks[b];
+		[heap retain];
+		[block.first release];
+		block = { heap, heap ? heapOffset + (b - blocks.location) : 0 };
+	}
+	for (auto& view : _sparseTexelViews) {
+		NSUInteger start = std::max(blocks.location, view.firstBlock);
+		NSUInteger stop = std::min(end, view.firstBlock + view.blockCount);
+		if (start >= stop) { continue; }
+		viewMappings.push_back({ [view.texture retain], [heap retain],
+								 NSMakeRange(start - view.firstBlock, stop - start), heapOffset + (start - blocks.location) });
+	}
+}
+
+#if MVK_XCODE_26 && MVK_MACOS
+// Maps the textures of texel buffer views made after their sparse buffers were bound, waiting for that. A queue of its
+// own, which never waits for anything, so that a view can be made while a bind waits for semaphores (the bind maps
+// the textures of the views that exist when it is submitted; the view gets the buffer's mappings as submitted so far).
+static void mvkMapSparseTexelView(id<MTLDevice> mtlDevice, id<MTLTexture> texture, id<MTLHeap> const* heaps,
+								  const MTL4UpdateSparseTextureMappingOperation* ops, size_t count) {
+	static mutex lock;
+	static id<MTLDevice> queueDevice = nil;
+	static id<MTL4CommandQueue> queue = nil;
+	static id<MTLSharedEvent> event = nil;
+	static uint64_t value = 0;
+
+	lock_guard<mutex> guard(lock);
+	if (queueDevice != mtlDevice) {
+		[queue release];
+		[event release];
+		[queueDevice release];
+		queue = [mtlDevice newMTL4CommandQueueWithDescriptor: [[MTL4CommandQueueDescriptor new] autorelease] error: nil];	// retained
+		event = [mtlDevice newSharedEvent];		// retained
+		queueDevice = [mtlDevice retain];
+	}
+	if ( !queue || !event ) { return; }
+	for (size_t i = 0; i < count; ) {
+		size_t n = 1;
+		while (i + n < count && heaps[i + n] == heaps[i]) { n++; }
+		[queue updateTextureMappings: texture heap: heaps[i] operations: &ops[i] count: n];
+		i += n;
+	}
+	[queue signalEvent: event value: ++value];
+	[event waitUntilSignaledValue: value timeoutMS: 10000];
+}
+#endif
+
+// Metal can't make a texture of a sparse buffer: a texel buffer view of one is a sparse texture buffer of its own,
+// mapped onto the memory of the blocks it covers, as they are mapped now and by each later vkQueueBindSparse().
+// It must start at a block. A sparse texture buffer's tile is one 64 KiB block of texels, in order, whatever the format.
+id<MTLTexture> MVKBuffer::newSparseTexelView(MTLTextureDescriptor* mtlTexDesc, NSUInteger offset, NSUInteger byteCount) {
+#if MVK_XCODE_26 && MVK_MACOS
+	NSUInteger blockSize = MVKPhysicalDevice::kSparseBlockSize;
+	if (offset % blockSize || offset / blockSize >= _sparseBlocks.size()) {
+		reportWarning(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateBufferView(): A texel buffer view of a sparse buffer must start at a multiple of %lu bytes. This view reads zero.", (unsigned long)blockSize);
+		return nil;
+	}
+	mtlTexDesc.placementSparsePageSize = MTLSparsePageSize64;
+	id<MTLTexture> texture = [getMTLDevice() newTextureWithDescriptor: mtlTexDesc];	// retained
+	if ( !texture ) { return nil; }
+
+	NSUInteger firstBlock = offset / blockSize;
+	NSUInteger blockCount = std::min(mvkCeilingDivide(byteCount, blockSize), _sparseBlocks.size() - firstBlock);
+
+	lock_guard<mutex> lock(_sparseLock);
+	MVKSmallVector<MTL4UpdateSparseTextureMappingOperation, 8> ops;
+	MVKSmallVector<id<MTLHeap>, 8> heaps;
+	for (NSUInteger b = 0; b < blockCount; ) {
+		const auto& block = _sparseBlocks[firstBlock + b];
+		NSUInteger n = 1;
+		if (block.first) {
+			while (b + n < blockCount && _sparseBlocks[firstBlock + b + n].first == block.first &&
+				   _sparseBlocks[firstBlock + b + n].second == block.second + n) { n++; }
+			MTL4UpdateSparseTextureMappingOperation op = {};
+			op.mode = MTLSparseTextureMappingModeMap;
+			op.textureRegion = MTLRegionMake1D(b, n);
+			op.heapOffset = block.second;
+			ops.push_back(op);
+			heaps.push_back(block.first);
+		}
+		b += n;
+	}
+	if ( !ops.empty() ) { mvkMapSparseTexelView(getMTLDevice(), texture, heaps.data(), ops.data(), ops.size()); }
+	_sparseTexelViews.push_back({ [texture retain], firstBlock, blockCount });
+	_sparseTexelViewCount.fetch_add(1);
+	return texture;
+#else
+	return nil;
+#endif
+}
+
+void MVKBuffer::removeSparseTexelView(id<MTLTexture> texture) {
+	lock_guard<mutex> lock(_sparseLock);
+	for (size_t i = 0; i < _sparseTexelViews.size(); i++) {
+		if (_sparseTexelViews[i].texture == texture) {
+			[texture release];
+			_sparseTexelViews.erase(_sparseTexelViews.begin() + i);
+			_sparseTexelViewCount.fetch_sub(1);
+			return;
+		}
+	}
+}
+
 
 void MVKBuffer::initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes) {
 	if ( !handleTypes ) { return; }
@@ -218,6 +361,8 @@ void MVKBuffer::initExternalMemory(VkExternalMemoryHandleTypeFlags handleTypes) 
 // Memory detached in destructor too, as a fail-safe.
 MVKBuffer::~MVKBuffer() {
 	detachMemory();
+	for (auto& block : _sparseBlocks) { [block.first release]; }
+	for (auto& view : _sparseTexelViews) { [view.texture release]; }
 }
 
 // Overridden to detach from the resource memory when the app destroys this object.
@@ -277,9 +422,17 @@ id<MTLTexture> MVKBufferView::getMTLTexture() {
 				                                                                                      width: _textureSize.width
 				                                                                            resourceOptions: opts
 				                                                                                      usage: usage];
-			id<MTLTexture> tex = [mtlBuff newTextureWithDescriptor: mtlTexDesc
-			                                                offset: mtlBuffOffset
-			                                           bytesPerRow: _mtlBytesPerRow];
+			id<MTLTexture> tex = nil;
+			if (_buffer->isSparse()) {
+				tex = _buffer->newSparseTexelView(mtlTexDesc, mtlBuffOffset, _mtlBytesPerRow);
+				if ( !tex ) { return nil; }
+				_buffer->retain();
+				_isSparseView = true;
+			} else {
+				tex = [mtlBuff newTextureWithDescriptor: mtlTexDesc
+				                                 offset: mtlBuffOffset
+				                            bytesPerRow: _mtlBytesPerRow];
+			}
 			_device->makeResident(tex);
 			_device->getLiveResources().add(tex);
 			_mtlTexture = tex;
@@ -341,7 +494,12 @@ void MVKBufferView::detachMemory() {
 	if (id<MTLTexture> tex = _mtlTexture) {
 		_device->getLiveResources().remove(tex);
 		_device->removeResidency(tex);
+		if (_isSparseView) { _buffer->removeSparseTexelView(tex); }
 		[tex release];
 		_mtlTexture = nil;
+	}
+	if (_isSparseView) {
+		_isSparseView = false;
+		_buffer->release();
 	}
 }

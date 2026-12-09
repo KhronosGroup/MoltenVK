@@ -22,6 +22,7 @@
 #include "MVKQueue.h"
 #include "MVKPipeline.h"
 #include "MVKQueryPool.h"
+#include "MVKBuffer.h"
 #include "MVKFoundation.h"
 #include "MVKCmdDraw.h"
 #include "MVKCmdRendering.h"
@@ -312,7 +313,7 @@ void MVKCommandBuffer::submit(MVKQueueCommandBufferSubmission* cmdBuffSubmit,
 		clearPrefilledMTLCommandBuffer();
 	} else {
 		MVKCommandEncoder encoder(this);
-		encoder.encode(cmdBuffSubmit->getActiveMTLCommandBuffer(), pEncodingContext);
+		encoder.encode(cmdBuffSubmit->getActiveMTLCommandBuffer(), pEncodingContext, cmdBuffSubmit);
 	}
 
 	if ( !_supportsConcurrentExecution ) { _isExecutingNonConcurrently.clear(); }
@@ -414,10 +415,13 @@ void MVKCommandBuffer::recordBindPipeline(MVKCmdBindPipeline* mvkBindPipeline) {
 // MVKConfiguration::prefillMetalCommandBuffers is set to immediate prefilling,
 // because that would include app time between command submissions.
 void MVKCommandEncoder::encode(id<MTLCommandBuffer> mtlCmdBuff,
-							   MVKCommandEncodingContext* pEncodingContext) {
+							   MVKCommandEncodingContext* pEncodingContext,
+							   MVKQueueCommandBufferSubmission* pSubmission) {
 	uint64_t startTime = getPerformanceTimestamp();
 
+	_submission = pSubmission;
     beginEncoding(mtlCmdBuff, pEncodingContext);
+	flushSparseAliases();	// A write in an earlier command buffer of the submission, in this MTLCommandBuffer
     encodeCommands(_cmdBuffer->_head);
     endEncoding();
 
@@ -1337,6 +1341,24 @@ void MVKCommandEncoder::addActivatedQueries(MVKQueryPool* pQueryPool, uint32_t q
     while (query < endQuery) {
         it->second.push_back(query++);
     }
+}
+
+void MVKCommandEncoder::noteBufferWrite(MVKBuffer* mvkBuffer) {
+	if (_submission && mvkBuffer && mvkBuffer->hasSparseTexelViews()) { _submission->_queue->noteSparseAliasWrite(); }
+}
+
+// Metal sees a write to a sparse buffer through another virtual address mapped onto the same memory (the texture of
+// a texel buffer view) only in a later MTLCommandBuffer that a MTLSharedEvent orders after the writing one.
+void MVKCommandEncoder::flushSparseAliases() {
+	if ( !_submission || !_submission->_queue->hasSparseAliasWritePending() ) { return; }
+	if (_mtlRenderEncoder) { return; }	// Within a render pass, which a barrier can't end
+
+	endCurrentMetalEncoding();
+	finishQueries();
+	_mtlCmdBuffer = nil;
+	_submission->commitActiveMTLCommandBuffer();	// Signals the queue's sparse alias event, which the next one waits for
+	_stageCountersMTLFence = nil;	// Released when the committed MTLCommandBuffer completes
+	_mtlCmdBuffer = _submission->getActiveMTLCommandBuffer();
 }
 
 // Register a command buffer completion handler that finishes each activated query.

@@ -225,9 +225,22 @@ bool MVKDeviceMemory::ensureMTLHeap() {
 	// to untracked, since Vulkan uses explicit barriers anyway.
 	heapDesc.hazardTrackingMode = MTLHazardTrackingModeTracked;
 	heapDesc.size = _allocationSize;
+	bool isSparseBindingHeap = false;
+#if MVK_XCODE_26 && MVK_MACOS
+	// Private memory can back sparse resource blocks (vkQueueBindSparse()). Sparse resources reach its memory only
+	// through their mappings, so the heap is resident as a whole.
+	if (getPhysicalDevice()->supportsSparseResources() && _mtlStorageMode == MTLStorageModePrivate) {
+		heapDesc.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+		isSparseBindingHeap = true;
+	}
+#endif
 	_mtlHeap = [getMTLDevice() newHeapWithDescriptor: heapDesc];	// retained
 	[heapDesc release];
 	if (!_mtlHeap) { return false; }
+	if (isSparseBindingHeap) {
+		_isSparseBindingHeap = true;
+		_device->makeResident(_mtlHeap);
+	}
 
 	propagateDebugName();
 
@@ -526,6 +539,7 @@ MVKDeviceMemory::~MVKDeviceMemory() {
 		[buf release];
 	}
 
+	if (_isSparseBindingHeap) { _device->removeResidency(_mtlHeap); }
 	[_mtlHeap release];
 	_mtlHeap = nil;
 
