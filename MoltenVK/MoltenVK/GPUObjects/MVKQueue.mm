@@ -666,6 +666,7 @@ template <size_t N>
 void MVKQueueFullCommandBufferSubmission<N>::submitCommandBuffers() {
 	uint64_t startTime = getPerformanceTimestamp();
 
+	_encodingContext.submission = this;
 	for (auto& cbInfo : _cmdBuffers) { cbInfo.commandBuffer->submit(this, &_encodingContext); }
 
 	addPerformanceInterval(getPerformanceStats().queue.submitCommandBuffers, startTime);

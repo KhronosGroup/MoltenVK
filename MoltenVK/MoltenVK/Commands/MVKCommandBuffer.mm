@@ -1264,6 +1264,30 @@ void MVKCommandEncoder::markTimestamp(MVKTimestampQueryPool* pQueryPool, uint32_
 	}
 }
 
+void MVKCommandEncoder::prepareCounterSampleResolve() {
+	if ( !_timestampStageCounterQueries.empty() ) { endCurrentMetalEncoding(); }
+
+	// Prefilled command buffers are encoded with no submission, and can't continue in another MTLCommandBuffer.
+	MVKQueueCommandBufferSubmission* submission = _pEncodingContext->submission;
+	if ( !_pEncodingContext->hasStageCounterSamples || !submission ) { return; }
+
+	// The samples are resolved only once the MTLCommandBuffer that took them has completed. The new MTLCommandBuffer
+	// waits for an event that the previous one signals when it completes, so the host doesn't wait for the GPU.
+	endCurrentMetalEncoding();
+	// Each MTLCommandBuffer keeps the event until it completes.
+	id<MTLSharedEvent> mtlEvent = [getMTLDevice() newSharedEvent];		// retained
+	[_mtlCmdBuffer encodeSignalEvent: mtlEvent value: 1];
+	[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) { [mtlEvent release]; }];
+	submission->commitActiveMTLCommandBuffer();
+	_mtlCmdBuffer = submission->getActiveMTLCommandBuffer();		// not retained
+	_cmdBuffer->setMetalObjectLabel(_mtlCmdBuffer, _cmdBuffer->_debugName);
+	_stageCountersMTLFence = nil;		// Released when the previous MTLCommandBuffer completes
+	[_mtlCmdBuffer encodeWaitForEvent: mtlEvent value: 1];
+	[mtlEvent retain];
+	[_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mcb) { [mtlEvent release]; }];
+	_pEncodingContext->hasStageCounterSamples = false;
+}
+
 // Metal stage GPU counters need to be configured in a Metal render, compute, or BLIT encoder, meaning that the
 // Metal encoder needs to know about any Vulkan timestamp commands that will be executed during the execution
 // of a renderpass, or set of Vulkan dispatch or BLIT commands. In addition, there are a very small number of
@@ -1276,6 +1300,7 @@ void MVKCommandEncoder::markTimestamp(MVKTimestampQueryPool* pQueryPool, uint32_
 // Vulkan timestamp queries that have been executed during the execution of the previous Metal encoder.
 void MVKCommandEncoder::encodeTimestampStageCounterSamples() {
 	size_t qCnt = _timestampStageCounterQueries.size();
+	if (qCnt) { _pEncodingContext->hasStageCounterSamples = true; }
 	uint32_t qIdx = 0;
 	while (qIdx < qCnt) {
 

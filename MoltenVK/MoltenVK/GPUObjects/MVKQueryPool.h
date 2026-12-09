@@ -111,6 +111,7 @@ protected:
 	virtual id<MTLComputeCommandEncoder> encodeComputeCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, uint32_t index) { return nil; }
 	virtual void encodeDirectCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount,
 										 MVKBuffer* destBuffer, VkDeviceSize destOffset, VkDeviceSize stride);
+	virtual bool hasMTLCounterBuffer() { return false; }
 
 	struct DeferredCopy {
 		uint32_t firstQuery;
@@ -182,7 +183,7 @@ class MVKGPUCounterQueryPool : public MVKQueryPool {
 public:
 
 	/** Returns whether a MTLCounterBuffer is being used by this query pool. */
-	bool hasMTLCounterBuffer() { return _mtlCounterBuffer != nil; }
+	bool hasMTLCounterBuffer() override { return _mtlCounterBuffer != nil; }
 
 	/**
 	 * Returns the MTLCounterBuffer being used by this query pool,

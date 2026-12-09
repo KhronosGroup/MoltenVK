@@ -57,6 +57,8 @@ typedef struct MVKCommandEncodingContext {
 	uint32_t firstVisibilityResultOffsetInRenderPass = 0;
 	MVKVisibilityBuffer visibilityResultBuffer;
 	BarrierFenceSlots fenceSlots;
+	MVKQueueCommandBufferSubmission* submission = nullptr;	// The submission encoding, if not prefilling.
+	bool hasStageCounterSamples = false;	// Whether the current MTLCommandBuffer samples counters at stage boundaries.
 
 	void syncFences(MVKDevice *device, id<MTLCommandBuffer> mtlCommandBuffer);
 	MVKRenderPass* getRenderPass() { return _renderPass; }
@@ -475,6 +477,14 @@ public:
 
     /** Marks a timestamp for the specified query. */
     void markTimestamp(MVKTimestampQueryPool* pQueryPool, uint32_t query);
+
+	/**
+	 * Called before values sampled into a MTLCounterSampleBuffer are copied on the GPU. Timestamps are sampled
+	 * at pipeline stage boundaries when the current Metal encoder ends, and Metal resolves them only once the
+	 * MTLCommandBuffer that sampled them has completed. If any were sampled in the current MTLCommandBuffer,
+	 * it is committed, and encoding continues in a new one that waits for it to complete.
+	 */
+	void prepareCounterSampleResolve();
 
     /** Reset a range of queries. */
     void resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount);
