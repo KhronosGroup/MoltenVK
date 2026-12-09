@@ -1854,22 +1854,49 @@ void MVKCommandEncoderState::bindIndexBuffer(const MVKIndexMTLBufferBinding& buf
 }
 
 void MVKCommandEncoderState::offsetZeroDivisorVertexBuffers(MVKCommandEncoder& mvkEncoder, MVKGraphicsStage stage, MVKGraphicsPipeline* pipeline, uint32_t firstInstance) {
+	// Binds through the same path as the draw's vertex buffers, so the binding cache knows the offset now bound,
+	// and a dynamic stride is kept. A zero-divisor binding may be a translated one, which is fed from another
+	// binding's buffer at an offset.
+	bool dynamicStride = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
 	for (const auto& binding : pipeline->getZeroDivisorVertexBindings()) {
+		uint32_t sourceBinding = binding.first;
+		VkDeviceSize translationOffset = 0;
+		for (const auto& translatedBinding : pipeline->getTranslatedVertexBindings()) {
+			if (translatedBinding.translationBinding == binding.first) {
+				sourceBinding = translatedBinding.binding;
+				translationOffset = translatedBinding.translationOffset;
+				break;
+			}
+		}
+		const auto& buffer = _vkGraphics._vertexBuffers[sourceBinding];
 		uint32_t mtlBuffIdx = pipeline->getMetalBufferIndexForVertexAttributeBinding(binding.first);
-		auto& buffer = _vkGraphics._vertexBuffers[binding.first];
+		uint32_t instanceStride = dynamicStride ? buffer.stride : binding.second;
+		VkDeviceSize offset = buffer.offset + translationOffset + firstInstance * instanceStride;
+		id<MTLCommandEncoder> encoder;
+		MVKStageResourceBits* exists;
+		MVKStageResourceBindings* bindings;
+		const MVKVertexBufferBinder* binder;
 		switch (stage) {
 			case kMVKGraphicsStageVertex:
-				[mvkEncoder.getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl) setBufferOffset: buffer.offset + firstInstance * binding.second
-				                                                                                  atIndex: mtlBuffIdx];
+				encoder = mvkEncoder.getMTLComputeEncoder(kMVKCommandUseTessellationVertexTessCtl);
+				exists = &_mtlCompute._exists;
+				bindings = &_mtlCompute._bindings;
+				binder = &MVKVertexBufferBinder::Compute();
 				break;
 			case kMVKGraphicsStageRasterization:
-				[mvkEncoder._mtlRenderEncoder setVertexBufferOffset:buffer.offset + firstInstance * binding.second
-				                                            atIndex:mtlBuffIdx];
+				encoder = mvkEncoder._mtlRenderEncoder;
+				exists = &_mtlGraphics._exists.vertex();
+				bindings = &_mtlGraphics._bindings.vertex();
+				binder = &MVKVertexBufferBinder::Vertex();
 				break;
 			default:
 				assert(false); // If we hit this, something went wrong.
-				break;
+				continue;
 		}
+		if (dynamicStride)
+			bindVertexBuffer<true> (encoder, buffer.mtlBuffer, offset, buffer.stride, mtlBuffIdx, *exists, *bindings, *binder);
+		else
+			bindVertexBuffer<false>(encoder, buffer.mtlBuffer, offset, buffer.stride, mtlBuffIdx, *exists, *bindings, *binder);
 	}
 }
 
