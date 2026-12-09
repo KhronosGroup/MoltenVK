@@ -4917,7 +4917,11 @@ VkDeviceSize MVKDevice::getVkFormatTexelBufferAlignment(VkFormat format, MVKBase
 		// typically have stricter alignment requirements due to it being a 2-component format.
 		mtlPixFmt = mvkPixFmts->getChromaSubsamplingPlaneMTLPixelFormat(format, 1);
 	}
-	deviceAlignment = [mtlDev minimumLinearTextureAlignmentForPixelFormat: mtlPixFmt];
+	// Metal asserts, and ends the process, when asked about MTLPixelFormatInvalid. A format Metal has no pixel format for
+	// (such as VK_FORMAT_R32G32B32_SFLOAT) has no texel buffer features, so the device limit is enough for it.
+	if (mtlPixFmt != MTLPixelFormatInvalid) {
+		deviceAlignment = [mtlDev minimumLinearTextureAlignmentForPixelFormat: mtlPixFmt];
+	}
 
 	return deviceAlignment ? deviceAlignment : _physicalDevice->_properties.limits.minTexelBufferOffsetAlignment;
 }
