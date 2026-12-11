@@ -677,6 +677,15 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 				formatFeatures->formatA4B4G4R4 = canSupport4444;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT: {
+				// Metal's depth bias is in the units of the depth format, so only the default representation is supported.
+				auto* depthBiasFeatures = (VkPhysicalDeviceDepthBiasControlFeaturesEXT*)next;
+				depthBiasFeatures->depthBiasControl = true;
+				depthBiasFeatures->leastRepresentableValueForceUnormRepresentation = false;
+				depthBiasFeatures->floatRepresentation = false;
+				depthBiasFeatures->depthBiasExact = false;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT: {
 				auto* depthFeatures = (VkPhysicalDeviceDepthClipControlFeaturesEXT*)next;
 				depthFeatures->depthClipControl = true;
