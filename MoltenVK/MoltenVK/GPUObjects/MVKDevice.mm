@@ -670,6 +670,13 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 				swapchainMaintenance1Features->swapchainMaintenance1 = true;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR: {
+				// Metal has no image layouts, so VK_IMAGE_LAYOUT_GENERAL is as good as any other.
+				auto* unifiedLayoutsFeatures = (VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR*)next;
+				unifiedLayoutsFeatures->unifiedImageLayouts = true;
+				unifiedLayoutsFeatures->unifiedImageLayoutsVideo = false;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT: {
 				auto* formatFeatures = (VkPhysicalDevice4444FormatsFeaturesEXT*)next;
 				bool canSupport4444 = _metalFeatures.tileBasedDeferredRendering;

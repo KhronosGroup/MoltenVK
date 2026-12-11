@@ -320,6 +320,7 @@ In addition to core *Vulkan* functionality, **MoltenVK**  also supports the foll
 - `VK_KHR_swapchain_mutable_format`
 - `VK_KHR_synchronization2`
 - `VK_KHR_timeline_semaphore`
+- `VK_KHR_unified_image_layouts`
 - `VK_KHR_uniform_buffer_standard_layout`
 - `VK_KHR_variable_pointers`
 - `VK_KHR_vertex_attribute_divisor`
@@ -420,7 +421,10 @@ In addition to core *Vulkan* functionality, **MoltenVK**  also supports the foll
   - *Requires Apple GPU.*
 - `VK_AMD_shader_trinary_minmax`
   - *Requires Metal 2.1.*
+- `VK_GOOGLE_decorate_string`
 - `VK_GOOGLE_display_timing`
+- `VK_GOOGLE_hlsl_functionality1`
+- `VK_GOOGLE_user_type`
 - `VK_IMG_format_pvrtc`
   - *Requires Apple GPU.*
 - `VK_INTEL_shader_integer_functions2`
