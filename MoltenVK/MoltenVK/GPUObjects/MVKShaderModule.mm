@@ -51,6 +51,35 @@ MVKMTLFunction::~MVKMTLFunction() {
 	[_mtlFunction release];
 }
 
+void mvkGetShaderModuleIdentifier(const uint32_t* pCode, size_t codeSize, VkShaderModuleIdentifierEXT* pIdentifier) {
+	size_t wordCount = codeSize / sizeof(uint32_t);
+	uint64_t words[3] = {
+		codeSize,
+		mvkHash(pCode, wordCount),
+		mvkHash(pCode, wordCount, 0x9e3779b97f4a7c15ull),
+	};
+	pIdentifier->identifierSize = sizeof(words);
+	memset(pIdentifier->identifier, 0, sizeof(pIdentifier->identifier));
+	memcpy(pIdentifier->identifier, words, sizeof(words));
+}
+
+bool mvkStageHasOnlyModuleIdentifier(const VkPipelineShaderStageCreateInfo& stage) {
+	if (stage.module) { return false; }
+	bool hasIdentifier = false;
+	for (const auto* next = (const VkBaseInStructure*)stage.pNext; next; next = next->pNext) {
+		switch (next->sType) {
+			case VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO:
+				return false;
+			case VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT:
+				hasIdentifier = ((const VkPipelineShaderStageModuleIdentifierCreateInfoEXT*)next)->identifierSize > 0;
+				break;
+			default:
+				break;
+		}
+	}
+	return hasIdentifier;
+}
+
 
 #pragma mark -
 #pragma mark MVKShaderLibrary

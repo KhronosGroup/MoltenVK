@@ -801,6 +801,12 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 				atomicFloatFeatures->sparseImageFloat32AtomicAdd = false;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT: {
+				// Identifiers are hashes of the SPIR-V. A pipeline made from identifiers alone always needs compiling.
+				auto* identifierFeatures = (VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT*)next;
+				identifierFeatures->shaderModuleIdentifier = true;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
 				auto* texelBuffAlignFeatures = (VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*)next;
 				texelBuffAlignFeatures->texelBufferAlignment = true;
@@ -1338,6 +1344,15 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 				sampLocnProps->sampleLocationCoordinateRange[1] = kMVKMaxSampleLocationCoordinate;
 				sampLocnProps->sampleLocationSubPixelBits = mvkPowerOfTwoExponent(kMVKSampleLocationCoordinateGridSize);
 				sampLocnProps->variableSampleLocations = true;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT: {
+				// Identifies how mvkGetShaderModuleIdentifier() hashes SPIR-V.
+				static constexpr uint8_t algorithmUUID[VK_UUID_SIZE] = {
+					0x6d, 0x76, 0x6b, 0x2d, 0x73, 0x70, 0x76, 0x2d, 0x68, 0x61, 0x73, 0x68, 0x00, 0x00, 0x00, 0x01,
+				};
+				auto* identifierProps = (VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT*)next;
+				mvkCopy(identifierProps->shaderModuleIdentifierAlgorithmUUID, algorithmUUID, VK_UUID_SIZE);
 				break;
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT: {
@@ -4398,6 +4413,17 @@ void MVKDevice::destroyPipelineLayout(MVKPipelineLayout* mvkPLL,
 	if (mvkPLL) { mvkPLL->destroy(); }
 }
 
+static bool mvkPipelineHasOnlyModuleIdentifiers(const VkComputePipelineCreateInfo* pCreateInfo) {
+	return mvkStageHasOnlyModuleIdentifier(pCreateInfo->stage);
+}
+
+static bool mvkPipelineHasOnlyModuleIdentifiers(const VkGraphicsPipelineCreateInfo* pCreateInfo) {
+	for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+		if (mvkStageHasOnlyModuleIdentifier(pCreateInfo->pStages[i])) { return true; }
+	}
+	return false;
+}
+
 template<typename PipelineType, typename PipelineInfoType>
 VkResult MVKDevice::createPipelines(VkPipelineCache pipelineCache,
                                     uint32_t count,
@@ -4426,6 +4452,13 @@ VkResult MVKDevice::createPipelines(VkPipelineCache pipelineCache,
 				int32_t parentPLIdx = pCreateInfo->basePipelineIndex;
 				if ( !vkParentPL && (parentPLIdx >= 0)) { vkParentPL = pPipelines[parentPLIdx]; }
 				parentPL = vkParentPL ? (MVKPipeline*)vkParentPL : VK_NULL_HANDLE;
+			}
+
+			// A stage given only by a shader module identifier always needs compiling (VK_EXT_shader_module_identifier).
+			if (mvkPipelineHasOnlyModuleIdentifiers(pCreateInfo)) {
+				if (rslt == VK_SUCCESS) { rslt = VK_PIPELINE_COMPILE_REQUIRED; }
+				ignoreFurtherPipelines = mvkIsAnyFlagEnabled(createFlags, VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT);
+				continue;
 			}
 
 			// Create the pipeline and if creation was successful, insert the new pipeline in the return array.
