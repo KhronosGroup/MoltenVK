@@ -4440,6 +4440,34 @@ MVK_PUBLIC_VULKAN_SYMBOL VkResult vkGetPastPresentationTimingGOOGLE(
 
 
 #pragma mark -
+#pragma mark VK_AMD_buffer_marker extension
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdWriteBufferMarkerAMD(
+	VkCommandBuffer                             commandBuffer,
+	VkPipelineStageFlagBits                     pipelineStage,
+	VkBuffer                                    dstBuffer,
+	VkDeviceSize                                dstOffset,
+	uint32_t                                    marker) {
+
+	MVKTraceVulkanCallStart();
+	MVKAddCmd(WriteBufferMarker, commandBuffer, dstBuffer, dstOffset, marker);
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdWriteBufferMarker2AMD(
+	VkCommandBuffer                             commandBuffer,
+	VkPipelineStageFlags2                       stage,
+	VkBuffer                                    dstBuffer,
+	VkDeviceSize                                dstOffset,
+	uint32_t                                    marker) {
+
+	MVKTraceVulkanCallStart();
+	MVKAddCmd(WriteBufferMarker, commandBuffer, dstBuffer, dstOffset, marker);
+	MVKTraceVulkanCallEnd();
+}
+
+
+#pragma mark -
 #pragma mark VK_AMD_draw_indirect_count
 
 MVK_PUBLIC_VULKAN_CORE_ALIAS(vkCmdDrawIndexedIndirectCount, AMD);

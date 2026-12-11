@@ -447,3 +447,26 @@ protected:
     VkDeviceSize _dstOffset;
     VkDeviceSize _dataSize;
 };
+
+
+#pragma mark -
+#pragma mark MVKCmdWriteBufferMarker
+
+/** Vulkan command to write a marker into a buffer (VK_AMD_buffer_marker). */
+class MVKCmdWriteBufferMarker : public MVKCommand {
+
+public:
+	VkResult setContent(MVKCommandBuffer* cmdBuff,
+						VkBuffer dstBuffer,
+						VkDeviceSize dstOffset,
+						uint32_t marker);
+
+	void encode(MVKCommandEncoder* cmdEncoder) override;
+
+protected:
+	MVKCommandTypePool<MVKCommand>* getTypePool(MVKCommandPool* cmdPool) override;
+
+	MVKBuffer* _dstBuffer;
+	VkDeviceSize _dstOffset;
+	uint32_t _marker;
+};
