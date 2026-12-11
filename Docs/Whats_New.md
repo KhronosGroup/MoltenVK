@@ -19,10 +19,14 @@ MoltenVK 1.4.3
 Released TBD
 
 - Add support for the following extensions:
+  - `VK_KHR_unified_image_layouts`
   - `VK_EXT_depth_clip_enable`
   - `VK_EXT_multi_draw`
   - `VK_EXT_nested_command_buffer`
   - `VK_EXT_ycbcr_2plane_444_formats`
+  - `VK_GOOGLE_decorate_string`
+  - `VK_GOOGLE_hlsl_functionality1`
+  - `VK_GOOGLE_user_type`
 - Fix inconsistent image `memoryTypeBits` when `VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT` is used.
 - Fix shader stage interface matching of 16-bit floating point variables.
 - Fix spurious warning about blending on attachment formats that do not support it.
