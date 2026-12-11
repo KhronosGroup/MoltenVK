@@ -19,6 +19,7 @@ MoltenVK 1.4.3
 Released TBD
 
 - Add support for the following extensions:
+  - `VK_EXT_depth_bias_control` with the default depth bias representation only
   - `VK_EXT_depth_clip_enable`
   - `VK_EXT_multi_draw`
   - `VK_EXT_nested_command_buffer`

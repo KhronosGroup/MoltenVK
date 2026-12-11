@@ -3992,6 +3992,20 @@ MVK_PUBLIC_VULKAN_SYMBOL void vkSubmitDebugUtilsMessageEXT(
 
 
 #pragma mark -
+#pragma mark VK_EXT_depth_bias_control extension
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkCmdSetDepthBias2EXT(
+	VkCommandBuffer                             commandBuffer,
+	const VkDepthBiasInfoEXT*                   pDepthBiasInfo) {
+
+	// Only the default depth bias representation is supported, which is that of vkCmdSetDepthBias().
+	MVKTraceVulkanCallStart();
+	MVKAddCmd(SetDepthBias, commandBuffer, {pDepthBiasInfo->depthBiasConstantFactor, pDepthBiasInfo->depthBiasClamp, pDepthBiasInfo->depthBiasSlopeFactor} );
+	MVKTraceVulkanCallEnd();
+}
+
+
+#pragma mark -
 #pragma mark VK_EXT_extended_dynamic_state
 
 MVK_PUBLIC_VULKAN_CORE_ALIAS(vkCmdBindVertexBuffers2, EXT);
