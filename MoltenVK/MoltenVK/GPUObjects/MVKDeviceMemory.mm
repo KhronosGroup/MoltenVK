@@ -25,6 +25,9 @@
 #include <cstdlib>
 #include <stdlib.h>
 #include <os/lock.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <sys/mman.h>
 
 using namespace std;
 
@@ -49,10 +52,39 @@ VkResult MVKDeviceMemory::map(const VkMemoryMapInfo* pMemoryMapInfo, void** ppDa
 		return reportError(VK_ERROR_OUT_OF_HOST_MEMORY, "Could not allocate %llu bytes of host-accessible device memory.", _allocationSize);
 	}
 
-	_mappedRange.offset = pMemoryMapInfo->offset;
-	_mappedRange.size = adjustMemorySize(pMemoryMapInfo->size, pMemoryMapInfo->offset);
+	VkDeviceSize mapSize = adjustMemorySize(pMemoryMapInfo->size, pMemoryMapInfo->offset);
+	void* pData = (void*)((uintptr_t)_pMemory + pMemoryMapInfo->offset);
 
-	*ppData = (void*)((uintptr_t)_pMemory + pMemoryMapInfo->offset);
+	// A placed mapping (VK_EXT_map_memory_placed) shares the memory's pages at the address the app gives,
+	// replacing whatever the app had mapped there.
+	if (mvkIsAnyFlagEnabled(pMemoryMapInfo->flags, VK_MEMORY_MAP_PLACED_BIT_EXT)) {
+		void* placedAddress = nullptr;
+		for (const auto* next = (const VkBaseInStructure*)pMemoryMapInfo->pNext; next; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT) {
+				placedAddress = ((const VkMemoryMapPlacedInfoEXT*)next)->pPlacedAddress;
+			}
+		}
+		size_t pageMask = vm_page_size - 1;
+		size_t placedSize = (mapSize + pageMask) & ~pageMask;
+		if ( !placedAddress || ((uintptr_t)placedAddress & pageMask) || ((uintptr_t)pData & pageMask) ) {
+			return reportError(VK_ERROR_MEMORY_MAP_FAILED, "vkMapMemory2(): The placed address and the memory to map must be page-aligned.");
+		}
+		mach_vm_address_t target = (mach_vm_address_t)placedAddress;
+		vm_prot_t curProt, maxProt;
+		kern_return_t kr = mach_vm_remap(mach_task_self(), &target, placedSize, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+										 mach_task_self(), (mach_vm_address_t)pData, false, &curProt, &maxProt, VM_INHERIT_SHARE);
+		if (kr != KERN_SUCCESS || target != (mach_vm_address_t)placedAddress) {
+			return reportError(VK_ERROR_MEMORY_MAP_FAILED, "vkMapMemory2(): Could not place the mapping at %p (%s).", placedAddress, mach_error_string(kr));
+		}
+		_placedAddress = placedAddress;
+		_placedSize = placedSize;
+		pData = placedAddress;
+	}
+
+	_mappedRange.offset = pMemoryMapInfo->offset;
+	_mappedRange.size = mapSize;
+
+	*ppData = pData;
 
 	// Coherent memory does not require flushing by app, so we must flush now
 	// to support Metal textures that actually reside in non-coherent memory.
@@ -76,6 +108,17 @@ VkResult MVKDeviceMemory::unmap(const VkMemoryUnmapInfo* pUnmapMemoryInfo) {
 
 	_mappedRange.offset = 0;
 	_mappedRange.size = 0;
+
+	// A placed mapping's range is unmapped, or with VK_MEMORY_UNMAP_RESERVE_BIT_EXT, left reserved and inaccessible.
+	if (_placedAddress) {
+		if (mvkIsAnyFlagEnabled(pUnmapMemoryInfo->flags, VK_MEMORY_UNMAP_RESERVE_BIT_EXT)) {
+			mmap(_placedAddress, _placedSize, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+		} else {
+			munmap(_placedAddress, _placedSize);
+		}
+		_placedAddress = nullptr;
+		_placedSize = 0;
+	}
 
 	return VK_SUCCESS;
 }
@@ -505,6 +548,9 @@ void MVKDeviceMemory::initExternalMemory(MVKImage* dedicatedImage, bool wantsHea
 }
 
 MVKDeviceMemory::~MVKDeviceMemory() {
+	// Freeing memory unmaps it.
+	if (_placedAddress) { munmap(_placedAddress, _placedSize); }
+
 	// Unbind any resources that are using me.
 	// Manually null the binding parameter to prevent them from trying to remove themselves from the array.
 	// This will leave texture buffer pointers dangling, but according to Vulkan, those are not supposed to be used again anyways.
