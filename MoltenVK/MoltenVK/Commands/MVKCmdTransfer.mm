@@ -1797,3 +1797,35 @@ void MVKCmdUpdateBuffer::encode(MVKCommandEncoder* cmdEncoder) {
     }];
 }
 
+
+
+#pragma mark -
+#pragma mark MVKCmdWriteBufferMarker
+
+VkResult MVKCmdWriteBufferMarker::setContent(MVKCommandBuffer* cmdBuff,
+											 VkBuffer dstBuffer,
+											 VkDeviceSize dstOffset,
+											 uint32_t marker) {
+	_dstBuffer = (MVKBuffer*)dstBuffer;
+	_dstOffset = dstOffset;
+	_marker = marker;
+	return VK_SUCCESS;
+}
+
+// The marker is written once the commands before it are done, whatever stage it names. Metal can't write
+// a buffer from a render encoder without drawing, so in a render pass, the Metal render pass is ended,
+// storing its attachments, and started again after the write.
+void MVKCmdWriteBufferMarker::encode(MVKCommandEncoder* cmdEncoder) {
+	bool inRenderEncoder = cmdEncoder->_mtlRenderEncoder != nil;
+	if (inRenderEncoder) { cmdEncoder->encodeStoreActions(true); }
+
+	id<MTLBlitCommandEncoder> mtlBlitEnc = cmdEncoder->getMTLBlitEncoder(kMVKCommandUseUpdateBuffer);
+	const MVKMTLBufferAllocation* srcMTLBufferAlloc = cmdEncoder->copyToTempMTLBufferAllocation(&_marker, sizeof(_marker));
+	[mtlBlitEnc copyFromBuffer: srcMTLBufferAlloc->_mtlBuffer
+				  sourceOffset: srcMTLBufferAlloc->_offset
+					  toBuffer: _dstBuffer->getMTLBuffer()
+			 destinationOffset: _dstBuffer->getMTLBufferOffset() + _dstOffset
+						  size: sizeof(_marker)];
+
+	if (inRenderEncoder) { cmdEncoder->beginMetalRenderPass(kMVKCommandUseRestartSubpass); }
+}
