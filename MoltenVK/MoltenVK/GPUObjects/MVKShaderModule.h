@@ -32,6 +32,15 @@ class MVKShaderCacheIterator;
 class MVKShaderLibraryCache;
 class MVKShaderModule;
 
+/** Sets a VK_EXT_shader_module_identifier identifier: the SPIR-V's size and two hashes of it. */
+void mvkGetShaderModuleIdentifier(const uint32_t* pCode, size_t codeSize, VkShaderModuleIdentifierEXT* pIdentifier);
+
+/**
+ * Returns whether a pipeline stage gives only a shader module identifier, with no module or module create info.
+ * Such a stage always needs compiling, since MoltenVK keeps no shaders by identifier.
+ */
+bool mvkStageHasOnlyModuleIdentifier(const VkPipelineShaderStageCreateInfo& stage);
+
 #pragma mark -
 #pragma mark MVKShaderLibrary
 

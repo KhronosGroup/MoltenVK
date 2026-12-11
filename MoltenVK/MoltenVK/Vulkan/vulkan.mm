@@ -4405,6 +4405,31 @@ void vkCmdSetSampleLocationsEXT(
 
 
 #pragma mark -
+#pragma mark VK_EXT_shader_module_identifier extension
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkGetShaderModuleIdentifierEXT(
+	VkDevice                                    device,
+	VkShaderModule                              shaderModule,
+	VkShaderModuleIdentifierEXT*                pIdentifier) {
+
+	MVKTraceVulkanCallStart();
+	const auto& spirv = ((MVKShaderModule*)shaderModule)->getSPIRV();
+	mvkGetShaderModuleIdentifier(spirv.data(), spirv.size() * sizeof(uint32_t), pIdentifier);
+	MVKTraceVulkanCallEnd();
+}
+
+MVK_PUBLIC_VULKAN_SYMBOL void vkGetShaderModuleCreateInfoIdentifierEXT(
+	VkDevice                                    device,
+	const VkShaderModuleCreateInfo*             pCreateInfo,
+	VkShaderModuleIdentifierEXT*                pIdentifier) {
+
+	MVKTraceVulkanCallStart();
+	mvkGetShaderModuleIdentifier(pCreateInfo->pCode, pCreateInfo->codeSize, pIdentifier);
+	MVKTraceVulkanCallEnd();
+}
+
+
+#pragma mark -
 #pragma mark VK_EXT_tooling_info extension
 
 MVK_PUBLIC_VULKAN_CORE_ALIAS(vkGetPhysicalDeviceToolProperties, EXT);
