@@ -752,6 +752,14 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
 				legacyDitheringFeatures->legacyDithering = getMVKConfig().useMetalPrivateAPI;
 				break;
 			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT: {
+				// The memory's pages are shared at the placed address with mach_vm_remap().
+				auto* placedFeatures = (VkPhysicalDeviceMapMemoryPlacedFeaturesEXT*)next;
+				placedFeatures->memoryMapPlaced = true;
+				placedFeatures->memoryMapRangePlaced = true;
+				placedFeatures->memoryUnmapReserve = true;
+				break;
+			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
 				auto* multiDrawFeatures = (VkPhysicalDeviceMultiDrawFeaturesEXT*)next;
 				multiDrawFeatures->multiDraw = true;
@@ -1303,6 +1311,12 @@ void MVKPhysicalDevice::getProperties(VkPhysicalDeviceProperties2* properties) {
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT: {
 				auto* extMemHostProps = (VkPhysicalDeviceExternalMemoryHostPropertiesEXT*)next;
 				extMemHostProps->minImportedHostPointerAlignment = _metalFeatures.hostMemoryPageSize;
+				break;
+			}
+			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT: {
+				// Mappings are placed a page at a time.
+				auto* placedProps = (VkPhysicalDeviceMapMemoryPlacedPropertiesEXT*)next;
+				placedProps->minPlacedMemoryMapAlignment = _metalFeatures.hostMemoryPageSize;
 				break;
 			}
 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NESTED_COMMAND_BUFFER_PROPERTIES_EXT: {

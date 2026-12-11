@@ -167,6 +167,8 @@ protected:
 	std::mutex _rezLock;
     VkDeviceSize _allocationSize = 0;
 	MVKMappedMemoryRange _mappedRange;
+	void* _placedAddress = nullptr;		// Where a placed mapping (VK_EXT_map_memory_placed) put the memory's pages.
+	size_t _placedSize = 0;
 	// Resource object that spans the whole VkDeviceMemory or supposedly does for the user.
 	// Due to MVKImages allocating the memory they'll use differently based on some criteria,
 	// we have no access to that memory unless we store a reference to that MTLTexture.

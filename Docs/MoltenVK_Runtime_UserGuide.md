@@ -367,6 +367,7 @@ In addition to core *Vulkan* functionality, **MoltenVK**  also supports the foll
   - *Requires a build of MoltenVK with `MVK_USE_METAL_PRIVATE_API` enabled.*
 - `VK_EXT_line_rasterization`
 - `VK_EXT_load_store_op_none`
+- `VK_EXT_map_memory_placed`
 - `VK_EXT_memory_budget`
   - *Requires Metal 2.0.*
 - `VK_EXT_metal_objects`
