@@ -256,6 +256,17 @@ void MVKBufferView::propagateDebugName() {
 
 #pragma mark Metal
 
+bool MVKBufferView::readMTLBufferInfo(id<MTLBuffer>& buffer, VkDeviceSize& bufferOffset, VkDeviceSize& bytesToCopy) {
+	buffer = _buffer->getMTLBuffer();
+	if (!buffer) { return false; }
+	bufferOffset = _buffer->getMTLBufferOffset() + _offset;
+	if (bufferOffset >= buffer.length) { return false; }
+	// _mtlBytesPerRow is rounded up for alignment, so it may run off the end of the buffer.
+	// Clamp it to the length of the buffer with the offset subtracted to avoid this.
+	bytesToCopy = std::min<VkDeviceSize>(_mtlBytesPerRow, buffer.length - bufferOffset);
+	return true;
+}
+
 id<MTLTexture> MVKBufferView::getMTLTexture() {
 	if (!_mtlTexture && _mtlPixelFormat) {
 
@@ -272,6 +283,23 @@ id<MTLTexture> MVKBufferView::getMTLTexture() {
 		id<MTLBuffer> mtlBuff = _buffer->getMTLBuffer();
 		VkDeviceSize mtlBuffOffset = _buffer->getMTLBufferOffset() + _offset;
 		@autoreleasepool {
+#if MVK_OS_SIMULATOR
+			// The simulator only allows linear textures to be stored within buffers
+			// private to the GPU. Copy the texture to a private shadow buffer which
+			// is synced with the source buffer during submits.
+			if (mtlBuff && mtlBuff.storageMode != MTLStorageModePrivate) {
+				if (!_mtlShadowBuffer) {
+					_mtlShadowBuffer = [getMTLDevice() newBufferWithLength: _mtlBytesPerRow
+					                                   options: MTLResourceStorageModePrivate];
+					_device->makeResident(_mtlShadowBuffer);
+					_device->getLiveResources().add(_mtlShadowBuffer);
+					lock_guard<mutex> shadowLock(_device->_shadowLock);
+					_device->_shadowBufferViews.push_back(this);
+				}
+				mtlBuff = _mtlShadowBuffer;
+				mtlBuffOffset = 0;
+			}
+#endif
 			MTLResourceOptions opts = (mtlBuff.cpuCacheMode << MTLResourceCPUCacheModeShift) | (mtlBuff.storageMode << MTLResourceStorageModeShift);
 			MTLTextureDescriptor* mtlTexDesc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat: _mtlPixelFormat
 				                                                                                      width: _textureSize.width
@@ -338,6 +366,16 @@ void MVKBufferView::destroy() {
 
 // Potentially called twice, from destroy() and destructor, so ensure everything is nulled out.
 void MVKBufferView::detachMemory() {
+	{
+		lock_guard<mutex> lock(_device->_shadowLock);
+		if (_mtlShadowBuffer) {
+			mvkRemoveFirstOccurance(_device->_shadowBufferViews, this);
+			_device->getLiveResources().remove(_mtlShadowBuffer);
+			_device->removeResidency(_mtlShadowBuffer);
+			[_mtlShadowBuffer release];
+			_mtlShadowBuffer = nil;
+		}
+	}
 	if (id<MTLTexture> tex = _mtlTexture) {
 		_device->getLiveResources().remove(tex);
 		_device->removeResidency(tex);

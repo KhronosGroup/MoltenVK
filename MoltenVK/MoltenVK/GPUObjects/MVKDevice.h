@@ -870,6 +870,12 @@ public:
 	/** Tell the GPU to be ready to use any of the GPU-addressable buffers. */
 	void encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVKResourceUsageStages stage);
 
+	/** Record blit to copy registered texel buffers into shadow buffers private to the GPU. */
+	void copyToShadowBuffers(id<MTLCommandBuffer> mtlCmdBuff);
+
+	/** Record blit to copy contents of previously shadowed storage texel buffers back into their source buffers. */
+	void copyFromShadowBuffers(id<MTLCommandBuffer> mtlCmdBuff);
+
 	/** Adds the specified host semaphore to be woken upon device loss. */
 	void addSemaphore(MVKSemaphoreImpl* sem4);
 
@@ -1051,6 +1057,7 @@ public:
 	}
 
 protected:
+	friend class MVKBufferView;
 	friend class MVKDeviceTrackingMixin;
 
 	void propagateDebugName() override  {}
@@ -1098,6 +1105,7 @@ protected:
 	MVKSmallVector<MVKSmallVector<MVKQueue*, kMVKQueueCountPerQueueFamily>, kMVKQueueFamilyCount> _queuesByQueueFamilyIndex;
 	MVKSmallVector<MVKResource*> _resources;
 	MVKSmallVector<MVKBuffer*> _gpuAddressableBuffers;
+	MVKSmallVector<MVKBufferView*, 4> _shadowBufferViews;
 	MVKSmallVector<MVKPrivateDataSlot*> _privateDataSlots;
 	MVKSmallVector<bool> _privateDataSlotsAvailability;
 	MVKSmallVector<MVKSemaphoreImpl*> _awaitingSemaphores;
@@ -1105,6 +1113,7 @@ protected:
 	MVKSmallVector<MVKVisibilityBuffer> _visibilityBuffers;
 	MVKLiveResourceSet _liveResources;
 	std::mutex _rezLock;
+	std::mutex _shadowLock;
 	std::mutex _sem4Lock;
     std::mutex _perfLock;
 	std::mutex _vizLock;

@@ -29,7 +29,7 @@ Released TBD
 - Fix `VkDeviceMemory` imported from a `MTLTexture` not backing the image bound to it, and over-releasing that texture.
 - Fix leak of the `MTLBuffer` of a host-coherent `VkDeviceMemory` that also holds a `MTLTexture`.
 - Fix pipeline cache matching incompatible shaders when the only difference was in dynamic buffer offset usage.
-
+- Fix crash when running on Apple's OS simulators caused by unhandled linear texture creation restrictions.
 
 
 MoltenVK 1.4.2

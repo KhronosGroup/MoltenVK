@@ -127,8 +127,11 @@ public:
 	void destroy() override;
 
 protected:
+	friend MVKDevice;
+
 	void propagateDebugName() override;
 	void detachMemory();
+	bool readMTLBufferInfo(id<MTLBuffer>& buffer, VkDeviceSize& bufferOffset, VkDeviceSize& bytesToCopy);
 
 	MVKBuffer* _buffer;
 	NSUInteger _offset;
@@ -136,6 +139,7 @@ protected:
 	id<MTLTexture> _mtlTexture;
 	MTLPixelFormat _mtlPixelFormat;
 	NSUInteger _mtlBytesPerRow;
+	id<MTLBuffer> _mtlShadowBuffer = nil;
 	VkExtent2D _textureSize;
 	std::mutex _lock;
 };

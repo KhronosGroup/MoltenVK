@@ -4651,6 +4651,51 @@ void MVKDevice::encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVK
 	}
 }
 
+void MVKDevice::copyToShadowBuffers(id<MTLCommandBuffer> mtlCmdBuff) {
+	lock_guard<mutex> lock(_shadowLock);
+	if (_shadowBufferViews.empty() || !mtlCmdBuff) { return; }
+
+	id<MTLBlitCommandEncoder> blit = [mtlCmdBuff blitCommandEncoder];
+	for (auto* bv : _shadowBufferViews) {
+		if (!bv->_mtlShadowBuffer) { continue; }
+
+		id<MTLBuffer> src;
+		VkDeviceSize srcOffset;
+		VkDeviceSize bytesToCopy;
+		if (!bv->readMTLBufferInfo(src, srcOffset, bytesToCopy)) {
+			continue;
+		}
+
+		[blit copyFromBuffer: src sourceOffset: srcOffset
+		      toBuffer: bv->_mtlShadowBuffer destinationOffset: 0 size: bytesToCopy];
+	}
+	[blit endEncoding];
+}
+
+void MVKDevice::copyFromShadowBuffers(id<MTLCommandBuffer> mtlCmdBuff) {
+	lock_guard<mutex> lock(_shadowLock);
+	if (_shadowBufferViews.empty() || !mtlCmdBuff) { return; }
+
+	id<MTLBlitCommandEncoder> blit = [mtlCmdBuff blitCommandEncoder];
+	for (auto* bv : _shadowBufferViews) {
+		// Only storage views are written by the GPU, so only they need copying back.
+		if (!bv->_mtlShadowBuffer || !mvkIsAnyFlagEnabled(bv->_usage, VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT)) {
+			continue;
+		}
+
+		id<MTLBuffer> src;
+		VkDeviceSize srcOffset;
+		VkDeviceSize bytesToCopy;
+		if (!bv->readMTLBufferInfo(src, srcOffset, bytesToCopy)) {
+			continue;
+		}
+
+		[blit copyFromBuffer: bv->_mtlShadowBuffer sourceOffset: 0
+		      toBuffer: src destinationOffset: srcOffset size: bytesToCopy];
+	}
+	[blit endEncoding];
+}
+
 MVKImage* MVKDevice::addImage(MVKImage* mvkImg) {
 	if ( !mvkImg ) { return mvkImg; }
 
