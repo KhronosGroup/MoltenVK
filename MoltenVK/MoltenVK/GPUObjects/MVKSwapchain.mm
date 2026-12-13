@@ -258,10 +258,11 @@ void MVKSwapchain::beginPresentation(const MVKImagePresentInfo& presentInfo) {
 
 void MVKSwapchain::endPresentation(const MVKImagePresentInfo& presentInfo, uint64_t beginPresentTime, uint64_t actualPresentTime) {
 	_unpresentedImageCount--;
-
+	if ( !actualPresentTime && isHeadless() ) { actualPresentTime = mvkGetRuntimeNanoseconds(); }
 	std::lock_guard<std::mutex> lock(_presentHistoryLock);
 
 	markFrameInterval();
+	if ( !actualPresentTime ) { return; }	// A dropped drawable has no display timing sample.
 	if (_presentHistoryCount < kMaxPresentationHistory) {
 		_presentHistoryCount++;
 	} else {
