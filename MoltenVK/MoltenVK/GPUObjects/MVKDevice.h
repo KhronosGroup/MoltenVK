@@ -30,6 +30,7 @@
 #include <shared_mutex>
 #include <string>
 #include <mutex>
+#include <unordered_map>
 #include <os/lock.h>
 
 #import <Metal/Metal.h>
@@ -48,6 +49,7 @@ class MVKImage;
 class MVKPresentableSwapchainImage;
 class MVKImageView;
 class MVKSwapchain;
+class MVKSwapchainPresenter;
 class MVKDeviceMemory;
 class MVKFence;
 class MVKSemaphore;
@@ -333,6 +335,12 @@ public:
 	 */
 	VkResult getPresentRectangles(MVKSurface* surface, uint32_t* pRectCount, VkRect2D* pRects);
 
+	/** Returns whether decoupled presentation is supported on this platform. */
+	bool supportsDecoupledPresentation() const;
+
+	/** Returns whether decoupled presentation is enabled and eligible for the specified surface. */
+	bool canUseDecoupledPresentation(MVKSurface* surface);
+
 
 #pragma mark Queues
 
@@ -431,6 +439,9 @@ public:
 
 	/** Returns the underlying Metal device. */
 	id<MTLDevice> getMTLDevice() const { return _mtlDevice; }
+
+	/** Returns the effective semaphore style after platform fallbacks. */
+	MVKSemaphoreStyle getVkSemaphoreStyle() const { return _vkSemaphoreStyle; }
 
 	/** Returns the MTLStorageMode that matches the Vulkan memory property flags. */
 	MTLStorageMode getMTLStorageModeFromVkMemoryPropertyFlags(VkMemoryPropertyFlags vkFlags);
@@ -993,7 +1004,7 @@ public:
 #else
 	void removeResidency(id<MTLAllocation> allocation) {
 		@synchronized(_residencySet) {
-			[_residencySet removeAllocation:allocation];
+			[_residencySet removeAllocation: allocation];
 			[_residencySet commit];
 		}
 	}
@@ -1052,6 +1063,11 @@ public:
 
 protected:
 	friend class MVKDeviceTrackingMixin;
+	friend class MVKSwapchainPresenter;
+
+	VkResult getPresentationResources(MTLPixelFormat format, id<MTLCommandQueue>& queue,
+									  id<MTLRenderPipelineState>& pipeline);
+	void notifyPresentersOfDeviceLoss();
 
 	void propagateDebugName() override  {}
 	MVKBuffer* addBuffer(MVKBuffer* mvkBuff);
@@ -1104,6 +1120,11 @@ protected:
 	MVKSmallVector<std::pair<MVKTimelineSemaphore*, uint64_t>> _awaitingTimelineSem4s;
 	MVKSmallVector<MVKVisibilityBuffer> _visibilityBuffers;
 	MVKLiveResourceSet _liveResources;
+	std::mutex _presentationLock;
+	MVKSmallVector<MVKSwapchainPresenter*> _presenters;
+	id<MTLCommandQueue> _presentationQueue = nil;
+	id<MTLLibrary> _presentationLibrary = nil;
+	std::unordered_map<MTLPixelFormat, id<MTLRenderPipelineState>> _presentationPipelines;
 	std::mutex _rezLock;
 	std::mutex _sem4Lock;
     std::mutex _perfLock;

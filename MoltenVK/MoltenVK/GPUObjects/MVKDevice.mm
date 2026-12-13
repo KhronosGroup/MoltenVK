@@ -1917,6 +1917,20 @@ VkResult MVKPhysicalDevice::getToolProperties(uint32_t* pToolCount, VkPhysicalDe
 
 #pragma mark Surfaces
 
+bool MVKPhysicalDevice::supportsDecoupledPresentation() const {
+#if MVK_MACOS && !MVK_MACCAT
+	return _metalFeatures.presentModeImmediate;
+#else
+	return false;
+#endif
+}
+
+bool MVKPhysicalDevice::canUseDecoupledPresentation(MVKSurface* surface) {
+	return getMVKConfig().decoupledPresentation &&
+		   supportsDecoupledPresentation() &&
+		   surface && !surface->isHeadless();
+}
+
 VkResult MVKPhysicalDevice::getSurfaceSupport(uint32_t queueFamilyIndex,
 											  MVKSurface* surface,
 											  VkBool32* pSupported) {
@@ -2039,18 +2053,21 @@ VkResult MVKPhysicalDevice::getSurfaceCapabilities(	const VkPhysicalDeviceSurfac
 	MVKSmallVector<VkPresentModeKHR> compatiblePresentModes;
 	if (presentMode != VK_PRESENT_MODE_MAX_ENUM_KHR) { compatiblePresentModes.push_back(presentMode); }
 
+	bool decoupleEligible = canUseDecoupledPresentation(surface);
+
 	// Customize results based on the provided present mode.
 	switch (presentMode) {
 		case VK_PRESENT_MODE_FIFO_KHR:
 			// This could be dodgy, because Metal may not match the Vulkan spec's tight
 			// requirements for transitioning from FIFO to IMMEDIATE, because the change to
 			// IMMEDIATE may occur while some FIFO items are still on the GPU queue.
-			if (_metalFeatures.presentModeImmediate) {
+			if (_metalFeatures.presentModeImmediate && !decoupleEligible) {
 				compatiblePresentModes.push_back(VK_PRESENT_MODE_IMMEDIATE_KHR);
 			}
 			break;
 		case VK_PRESENT_MODE_IMMEDIATE_KHR:
-			compatiblePresentModes.push_back(VK_PRESENT_MODE_FIFO_KHR);
+			// Switching between direct and decoupled presentation requires new images.
+			if (!decoupleEligible) { compatiblePresentModes.push_back(VK_PRESENT_MODE_FIFO_KHR); }
 			surfCaps.minImageCount = surfCaps.maxImageCount;	// Recommend always using max count to avoid visual tearing.
 			break;
 		case VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR:
@@ -3896,7 +3913,7 @@ VkResult MVKDevice::waitIdle() {
 }
 
 VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
-	lock_guard<mutex> lock(_sem4Lock);
+	unique_lock<mutex> lock(_sem4Lock);
 
 	setConfigurationResult(VK_ERROR_DEVICE_LOST);
 	if (alsoMarkPhysicalDevice) { _physicalDevice->setConfigurationResult(VK_ERROR_DEVICE_LOST); }
@@ -3911,7 +3928,9 @@ VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
 	}
 	_awaitingSemaphores.clear();
 	_awaitingTimelineSem4s.clear();
+	lock.unlock();
 
+	notifyPresentersOfDeviceLoss();
 	return getConfigurationResult();
 }
 
@@ -4239,6 +4258,71 @@ MVKImageView* MVKDevice::createImageView(const VkImageViewCreateInfo* pCreateInf
 void MVKDevice::destroyImageView(MVKImageView* mvkImgView,
 								 const VkAllocationCallbacks* pAllocator) {
 	if (mvkImgView) { mvkImgView->destroy(); }
+}
+
+// All swapchains on this device share the copy queue and shader library.
+// The presenter retains its queue and pipeline across asynchronous teardown.
+VkResult MVKDevice::getPresentationResources(MTLPixelFormat format, id<MTLCommandQueue>& queue,
+											 id<MTLRenderPipelineState>& pipeline) {
+	unique_lock<mutex> lock(_presentationLock);
+	id<MTLDevice> device = _physicalDevice->getMTLDevice();
+	if (!_presentationQueue) {
+		_presentationQueue = [device newCommandQueue];
+		if (!_presentationQueue) { return VK_ERROR_INITIALIZATION_FAILED; }
+		_presentationQueue.label = @"MoltenVK presentation queue";
+	}
+
+	// A normalized full-screen triangle also handles live resize and framebuffer-only drawables.
+	static const char* source = R"msl(
+		#include <metal_stdlib>
+		using namespace metal;
+		struct VertexOut {
+			float4 position [[position]];
+			float2 uv;
+		};
+		vertex VertexOut presentVertex(uint index [[vertex_id]]) {
+			float2 uv = float2((index << 1) & 2u, index & 2u);
+			// Texture coordinates start at the top left.
+			float2 pos = uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+			return { float4(pos, 0.0f, 1.0f), uv };
+		}
+		fragment float4 presentFragment(VertexOut in [[stage_in]],
+		                                texture2d<float, access::sample> src [[texture(0)]]) {
+			constexpr sampler s(coord::normalized, filter::nearest, address::clamp_to_edge);
+			return src.sample(s, in.uv);
+		}
+	)msl";
+
+	auto& state = _presentationPipelines[format];
+	if (!state) {
+		NSError* error = nil;
+		if (!_presentationLibrary) {
+			_presentationLibrary = [device newLibraryWithSource: [NSString stringWithUTF8String: source]
+														options: nil error: &error];
+		}
+		if (_presentationLibrary) {
+			MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+			desc.label = @"MoltenVK presentation pipeline";
+			id<MTLFunction> vert = [_presentationLibrary newFunctionWithName: @"presentVertex"];
+			id<MTLFunction> frag = [_presentationLibrary newFunctionWithName: @"presentFragment"];
+			desc.vertexFunction = vert;
+			desc.fragmentFunction = frag;
+			desc.colorAttachments[0].pixelFormat = format;
+			if (vert && frag) { state = [device newRenderPipelineStateWithDescriptor: desc error: &error]; }
+			[vert release];
+			[frag release];
+			[desc release];
+		}
+		if (!state) {
+			lock.unlock();
+			const char* reason = error.localizedDescription.UTF8String;
+			return reportError(VK_ERROR_INITIALIZATION_FAILED, "Could not create presentation pipeline: %s",
+							   reason ? reason : "Metal provided no error description.");
+		}
+	}
+	queue = [_presentationQueue retain];
+	pipeline = [state retain];
+	return VK_SUCCESS;
 }
 
 MVKSwapchain* MVKDevice::createSwapchain(const VkSwapchainCreateInfoKHR* pCreateInfo,
@@ -5576,6 +5660,19 @@ void MVKDevice::reservePrivateData(const VkDeviceCreateInfo* pCreateInfo) {
 }
 
 MVKDevice::~MVKDevice() {
+	if (_presentationQueue) {
+		@autoreleasepool {
+			// Each admitted copy was enqueued before its presenter detached.
+			id<MTLCommandBuffer> marker = [_presentationQueue commandBuffer];
+			marker.label = @"MoltenVK drain presentation queue";
+			[marker commit];
+			[marker waitUntilCompleted];
+		}
+		for (auto& entry : _presentationPipelines) { [entry.second release]; }
+		[_presentationLibrary release];
+		[_presentationQueue release];
+	}
+
 	if (_isPerformanceTracking) {
 		auto perfLogStyle = getMVKConfig().activityPerformanceLoggingStyle;
 		if (perfLogStyle == MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE_DEVICE_LIFETIME) {

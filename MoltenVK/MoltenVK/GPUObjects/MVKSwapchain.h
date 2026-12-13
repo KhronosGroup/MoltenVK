@@ -22,10 +22,13 @@
 #include "MVKImage.h"
 #include "MVKSmallVector.h"
 #include <mutex>
+#include <memory>
 
 #import <Metal/Metal.h>
 
 class MVKWatermark;
+class MVKSwapchainPresenter;
+@class MVKPresentationQueue;
 
 
 #pragma mark -
@@ -110,6 +113,13 @@ public:
 
 protected:
 	friend class MVKPresentableSwapchainImage;
+	friend class MVKSwapchainPresenter;
+
+	MVKPresentationQueue* _presentationQueue = nil;
+	std::shared_ptr<std::atomic<bool>> _layerConfigured;
+	id<CAMetalDrawable> getDirectDrawable();
+	VkResult queuePresentation(id<MTLCommandBuffer> mtlCmdBuff, MVKImagePresentInfo presentInfo);
+	std::shared_ptr<MVKSwapchainPresenter> _presenter;
 
 	void propagateDebugName() override;
 	void initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,

@@ -350,3 +350,8 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 #ifndef MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES
 #   define MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES 0
 #endif
+
+/** Present completed IMMEDIATE images asynchronously on native macOS. */
+#ifndef MVK_CONFIG_DECOUPLED_PRESENTATION
+#	define MVK_CONFIG_DECOUPLED_PRESENTATION 0
+#endif

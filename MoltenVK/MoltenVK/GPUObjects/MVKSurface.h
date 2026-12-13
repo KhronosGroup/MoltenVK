@@ -19,6 +19,7 @@
 #pragma once
 
 #include "MVKVulkanAPIObject.h"
+#include <atomic>
 #include <mutex>
 
 #import <Metal/Metal.h>
@@ -78,7 +79,7 @@ protected:
 	friend class MVKSwapchain;
 
 	void propagateDebugName() override {}
-	void setActiveSwapchain(MVKSwapchain* swapchain);
+	bool replaceActiveSwapchain(MVKSwapchain* expected, MVKSwapchain* replacement);
 	void initLayer(CAMetalLayer* mtlLayer, const char* vkFuncName, bool isHeadless);
 	void releaseLayer();
 
@@ -86,6 +87,6 @@ protected:
 	MVKInstance* _mvkInstance = nullptr;
 	CAMetalLayer* _mtlCAMetalLayer = nil;
 	MVKBlockObserver* _layerObserver = nil;
-	MVKSwapchain* _activeSwapchain = nullptr;
+	std::atomic<MVKSwapchain*> _activeSwapchain{nullptr};
 };
 

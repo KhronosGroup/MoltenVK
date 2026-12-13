@@ -167,6 +167,17 @@ If enabled, debugging capabilities will be enabled, including logging shader cod
 
 
 ---------------------------------------
+#### MVK_CONFIG_DECOUPLED_PRESENTATION
+
+##### Type: Boolean
+##### Default: `0`
+
+On native macOS, present on-screen `VK_PRESENT_MODE_IMMEDIATE_KHR` swapchains
+asynchronously so rendering can continue while waiting for a drawable. This uses
+three additional private textures at the swapchain resolution.
+
+
+---------------------------------------
 #### MVK_CONFIG_DEFAULT_GPU_CAPTURE_SCOPE_QUEUE_FAMILY_INDEX
 
 ##### Type: UInt32
