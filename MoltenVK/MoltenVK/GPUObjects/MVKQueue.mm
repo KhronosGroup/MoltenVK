@@ -468,6 +468,11 @@ VkResult MVKQueueCommandBufferSubmission::execute() {
 	// If using encoded semaphore waiting, do so now.
 	for (auto& ws : _waitSemaphores) { ws.encodeWait(getActiveMTLCommandBuffer()); }
 
+#if MVK_OS_SIMULATOR
+	// Copy to private shadow buffers before the GPU reads them.
+	getDevice()->copyToShadowBuffers(getActiveMTLCommandBuffer());
+#endif
+
 	// Wait time from an async vkQueueSubmit() call to starting submit and encoding of the command buffers
 	addPerformanceInterval(_queue->getPerformanceStats().queue.waitSubmitCommandBuffers, _creationTime);
 
@@ -476,6 +481,11 @@ VkResult MVKQueueCommandBufferSubmission::execute() {
 
 	// If using encoded semaphore signaling, do so now.
 	for (auto& ss : _signalSemaphores) { ss.encodeSignal(getActiveMTLCommandBuffer()); }
+
+#if MVK_OS_SIMULATOR
+	// Copy writes from the GPU back to the source buffers.
+	getDevice()->copyFromShadowBuffers(getActiveMTLCommandBuffer());
+#endif
 
 	// Commit the last MTLCommandBuffer.
 	// Nothing after this because callback might destroy this instance before this function ends.
