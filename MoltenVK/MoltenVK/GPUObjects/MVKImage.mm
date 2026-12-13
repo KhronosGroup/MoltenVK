@@ -1686,8 +1686,11 @@ VkResult MVKPresentableSwapchainImage::presentCAMetalDrawable(id<MTLCommandBuffe
 		signal(fence);
 		if (fence) { fence->release(); }
 		[mtlDrwbl release];
+		{
+			lock_guard<mutex> lock(_detachmentLock);
+			if (_swapchain) { _swapchain->notifyPresentComplete(presentInfo); }
+		}
 		release();
-		if (_swapchain) { _swapchain->notifyPresentComplete(presentInfo); }
 	}];
 
 	signal(signaler.semaphore, signaler.semaphoreSignalToken, mtlCmdBuff);
@@ -1722,15 +1725,20 @@ void MVKPresentableSwapchainImage::addPresentedHandler(id<CAMetalDrawable> mtlDr
 													   MVKImagePresentInfo presentInfo,
 													   MVKSwapchainSignaler signaler) {
 	beginPresentation(presentInfo);
-
 #if !MVK_OS_SIMULATOR
+	if ( !mtlDrawable ) {
+		endPresentation(presentInfo, signaler);
+		return;
+	}
+
 	[mtlDrawable addPresentedHandler: ^(id<MTLDrawable> mtlDrwbl) {
-		endPresentation(presentInfo, signaler, mtlDrwbl.presentedTime * 1.0e9);
+		double t = mtlDrwbl.presentedTime;
+		uint64_t ns = (t > 0.0) ? (uint64_t)(t * 1.0e9) : 0;
+		endPresentation(presentInfo, signaler, ns);
 	}];
 #else
-	// If MTLDrawable.presentedTime/addPresentedHandler isn't supported,
-	// treat it as if the present happened when requested.
-	endPresentation(presentInfo, signaler);
+	// The simulator has no drawable presentation timestamps.
+	endPresentation(presentInfo, signaler, mvkGetRuntimeNanoseconds());
 #endif
 }
 
@@ -1745,12 +1753,6 @@ void MVKPresentableSwapchainImage::beginPresentation(const MVKImagePresentInfo& 
 void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& presentInfo,
 												   const MVKSwapchainSignaler& signaler,
 												   uint64_t actualPresentTime) {
-
-	// If the presentation time is not available, use the current nanosecond runtime clock,
-	// which should be reasonably accurate (sub-ms) to the presentation time. The presentation
-	// time will not be available if the presentation did not actually happen, such as when
-	// running headless, or on a test harness that is not attached to the windowing system.
-	if (actualPresentTime == 0) { actualPresentTime = mvkGetRuntimeNanoseconds(); }
 
 	{	// Scope to avoid deadlock if release() is run within detachment lock
 		// If I have become detached from the swapchain, it means the swapchain, and possibly the
