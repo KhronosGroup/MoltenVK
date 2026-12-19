@@ -62,8 +62,8 @@ VkExtent2D MVKSurface::getNaturalExtent() {
 	return _mtlCAMetalLayer ? mvkVkExtent2DFromCGSize(_mtlCAMetalLayer.naturalDrawableSizeMVK) : kMVKUndefinedExtent;
 }
 
-void MVKSurface::setActiveSwapchain(MVKSwapchain* swapchain) {
-	_activeSwapchain = swapchain;
+bool MVKSurface::replaceActiveSwapchain(MVKSwapchain* expected, MVKSwapchain* replacement) {
+	return _activeSwapchain.compare_exchange_strong(expected, replacement, std::memory_order_acq_rel);
 }
 
 MVKSurface::MVKSurface(MVKInstance* mvkInstance,

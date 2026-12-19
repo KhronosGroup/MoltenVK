@@ -63,6 +63,12 @@ void mvkSetConfig(MVKConfiguration& dstMVKConfig, const MVKConfiguration& srcMVK
 
 	dstMVKConfig = srcMVKConfig;
 
+#if !MVK_MACOS || MVK_MACCAT
+	// Apply the platform restriction to both MVK_CONFIG_DECOUPLED_PRESENTATION
+	// from the environment and per-instance layer settings.
+	dstMVKConfig.decoupledPresentation = VK_FALSE;
+#endif
+
 	// Expand the shortcut versions, and add the VK_HEADER_VERSION.
 	dstMVKConfig.apiVersionToAdvertise = MVK_VULKAN_API_VERSION_HEADER(expandAPIVersion(dstMVKConfig.apiVersionToAdvertise));
 

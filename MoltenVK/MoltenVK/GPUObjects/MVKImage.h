@@ -497,6 +497,7 @@ public:
 
 protected:
 	friend MVKSwapchain;
+	friend class MVKSwapchainPresenter;
 
 	id<CAMetalDrawable> getCAMetalDrawable();
 	void addPresentedHandler(id<CAMetalDrawable> mtlDrawable, MVKImagePresentInfo presentInfo, MVKSwapchainSignaler signaler);
@@ -507,7 +508,7 @@ protected:
 	MVKSwapchainSignaler getPresentationSignaler();
 
 	id<CAMetalDrawable> _mtlDrawable = nil;
-	id<MTLTexture> _mtlTextureHeadless = nil;
+	id<MTLTexture> _mtlTexturePrivate = nil;
 	MVKSwapchainImageAvailability _availability;
 	MVKSmallVector<MVKSwapchainSignaler, 1> _availabilitySignalers;
 	MVKSwapchainSignaler _preSignaler = {};

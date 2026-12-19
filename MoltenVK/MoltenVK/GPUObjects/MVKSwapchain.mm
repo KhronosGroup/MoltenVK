@@ -27,12 +27,459 @@
 #include "MVKWatermarkShaderSource.h"
 #include "mvk_datatypes.hpp"
 #include <libkern/OSByteOrder.h>
+#import <objc/runtime.h>
+#import <QuartzCore/CATransaction.h>
+#include <dispatch/dispatch.h>
+#include <condition_variable>
+#include <deque>
+#include <chrono>
+#include <algorithm>
+#include <utility>
 
 #import "CAMetalLayer+MoltenVK.h"
 #import "MVKBlockObserver.h"
 
 
 using namespace std;
+
+
+#pragma mark -
+#pragma mark MVKSwapchainPresenter
+
+// Associate the serial executor with the layer so even a newly created
+// surface on the same layer observes a pending handoff. The layer owns
+// the executor. An idle direct successor can restore the timeout inline.
+@interface MVKPresentationQueue : NSObject {
+@public
+	dispatch_queue_t queue;
+	dispatch_group_t work;
+	BOOL timeoutOverridden;
+	BOOL previousTimeout;
+}
+@end
+
+@implementation MVKPresentationQueue
+- (instancetype)init {
+	if ((self = [super init])) {
+		auto attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+		attr = dispatch_queue_attr_make_with_autorelease_frequency(attr, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+		queue = dispatch_queue_create("MoltenVK presentation", attr);
+		work = dispatch_group_create();
+	}
+	return self;
+}
+
+- (void)dealloc {
+	dispatch_release(work);
+	dispatch_release(queue);
+	[super dealloc];
+}
+@end
+
+static MVKPresentationQueue* getPresentationQueue(CAMetalLayer* layer, bool create) {
+	static char key;
+	if (!layer) { return nil; }
+	static mutex queueLock;
+	lock_guard<mutex> lock(queueLock);
+	auto* executor = (MVKPresentationQueue*)objc_getAssociatedObject(layer, &key);
+	if (!executor && create) {
+		executor = [MVKPresentationQueue new];
+		objc_setAssociatedObject(layer, &key, executor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		[executor release];
+	}
+	return executor;
+}
+
+// The serial queue has no run loop to flush implicit Core Animation transactions.
+static void dispatchLayerUpdate(MVKPresentationQueue* executor, dispatch_block_t update,
+								shared_ptr<atomic<bool>> configured = nullptr) {
+	dispatch_group_async(executor->work, executor->queue, ^{
+		[CATransaction begin];
+		[CATransaction setDisableActions: YES];
+		update();
+		[CATransaction commit];
+		[CATransaction flush];
+		if (configured) { configured->store(true); }
+	});
+}
+
+static void restoreDrawableTimeout(MVKPresentationQueue* executor, CAMetalLayer* layer) {
+	if (executor->timeoutOverridden && [layer respondsToSelector: @selector(setAllowsNextDrawableTimeout:)]) {
+		layer.allowsNextDrawableTimeout = executor->previousTimeout;
+		executor->timeoutOverridden = NO;
+	}
+}
+
+// The last reference may belong to either Metal completion handler.
+// Release the retained Metal objects away from Metal's callbacks.
+class MVKSwapchainPresenter : public enable_shared_from_this<MVKSwapchainPresenter> {
+public:
+	MVKSwapchainPresenter(MVKSwapchain* swapchain) : _swapchain(swapchain) {}
+	~MVKSwapchainPresenter();
+
+	static void dispose(MVKSwapchainPresenter* presenter) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			@autoreleasepool { delete presenter; }
+		});
+	}
+
+	VkResult start();
+	void notifyDeviceLost();
+	void stop();
+	void detach();
+	VkResult acquire(uint64_t timeout, MVKSemaphore* semaphore, MVKFence* fence, uint32_t* pIndex);
+	void recycle(MVKPresentableSwapchainImage* image);
+	VkResult submit(id<MTLCommandBuffer> mtlCmdBuff, MVKImagePresentInfo info);
+
+private:
+	struct Present {
+		MVKImagePresentInfo info;
+		uint64_t serial;
+		bool retired = false;
+	};
+
+	void publish(Present* frame, bool completed);
+	void retire(Present* frame);
+	void scheduleLocked();
+	void run();
+	bool present(Present* frame, id<MTLTexture> src, id<CAMetalDrawable> drawable);
+	void trackDisplay(MVKImagePresentInfo info, id<CAMetalDrawable> drawable);
+
+	MVKSwapchain* _swapchain;
+	CAMetalLayer* _layer = nil;
+	id<MTLCommandQueue> _queue = nil;
+	id<MTLRenderPipelineState> _pipeline = nil;
+	Present* _inFlight = nullptr;
+	id<MTLTexture> _retiredTexture = nil;
+	MVKPresentationQueue* _executor = nil;
+	bool _scheduled = false;
+	mutex _lock;
+	condition_variable _changed;
+	bool _stopping = false;
+	bool _deviceLost = false;
+	// Push at the back and pop only retired fronts, keeping pending pointers stable.
+	deque<Present> _orderedPresents;
+	Present* _ready = nullptr;
+	uint64_t _lastCompleted = 0;
+	uint64_t _submitted = 0;
+};
+
+VkResult MVKSwapchainPresenter::start() {
+	@autoreleasepool {
+		_layer = [_swapchain->getCAMetalLayer() retain];
+		if (!_layer) { return VK_ERROR_SURFACE_LOST_KHR; }
+		if (!_swapchain->getImageCount()) { return VK_ERROR_INITIALIZATION_FAILED; }
+		_executor = _swapchain->_presentationQueue;	// Owned by the retained layer.
+		auto* device = _swapchain->getDevice();
+		auto format = _swapchain->getPresentableImage(0)->getMTLPixelFormat();
+		VkResult result = device->getPresentationResources(format, _queue, _pipeline);
+		if (result != VK_SUCCESS) { return result; }
+		lock_guard<mutex> lock(device->_presentationLock);
+		device->_presenters.push_back(this);
+		return device->getConfigurationResult();
+	}
+}
+
+// Registration lasts until detach. Never take the device lock while holding _lock.
+void MVKDevice::notifyPresentersOfDeviceLoss() {
+	lock_guard<mutex> lock(_presentationLock);
+	for (auto* presenter : _presenters) { presenter->notifyDeviceLost(); }
+}
+
+void MVKSwapchainPresenter::notifyDeviceLost() {
+	lock_guard<mutex> lock(_lock);
+	_deviceLost = true;
+	_changed.notify_all();
+}
+
+// Close admission before enqueueing the next owner's configuration. Any
+// already admitted step runs to completion ahead of it on the same queue.
+void MVKSwapchainPresenter::stop() {
+	Present* pending;
+	{
+		lock_guard<mutex> lock(_lock);
+		if (_stopping) { return; }
+		_stopping = true;
+		pending = std::exchange(_ready, nullptr);
+	}
+	_changed.notify_all();
+	if (pending) { retire(pending); }
+}
+
+void MVKSwapchainPresenter::detach() {
+	stop();
+	auto* device = _swapchain->getDevice();
+	{
+		lock_guard<mutex> lock(device->_presentationLock);
+		mvkRemoveFirstOccurance(device->_presenters, this);
+	}
+	{
+		lock_guard<mutex> lock(_lock);
+		// The worker may still be encoding. Keep the source alive until it finishes.
+		if (_inFlight) {
+			_retiredTexture = std::exchange(_inFlight->info.presentableImage->_mtlTexturePrivate, nil);
+		}
+		_swapchain = nullptr;
+	}
+	// The copy binds the texture directly. Drop device tracking outside the callback lock.
+	if (_retiredTexture) {
+		device->removeResidency(_retiredTexture);
+		device->getLiveResources().remove(_retiredTexture);
+	}
+}
+
+MVKSwapchainPresenter::~MVKSwapchainPresenter() {
+	[_retiredTexture release];
+	[_pipeline release];
+	[_queue release];
+	[_layer release];
+}
+
+// The render queue cannot encode a deferred acquisition signal before the
+// independent presentation queue has finished reading a private texture.
+// Only reserve genuinely free images. Signal outside the presenter lock.
+VkResult MVKSwapchainPresenter::acquire(uint64_t timeout, MVKSemaphore* semaphore,
+									   MVKFence* fence, uint32_t* pIndex) {
+	MVKPresentableSwapchainImage* image = nullptr;
+	{
+		unique_lock<mutex> lock(_lock);
+		auto available = [&] {
+			if (_stopping || _deviceLost) { return true; }
+			for (auto* img : _swapchain->_presentableImages) {
+				if (img->_availability.isAvailable &&
+					(!image || img->_availability < image->_availability)) { image = img; }
+			}
+			return image != nullptr;
+		};
+		if (timeout == UINT64_MAX) {
+			_changed.wait(lock, available);
+		} else {
+			auto duration = chrono::nanoseconds(min<uint64_t>(timeout, INT64_MAX / 2));
+			if ( !_changed.wait_for(lock, duration, available) ) { return timeout ? VK_TIMEOUT : VK_NOT_READY; }
+		}
+		if (_deviceLost) { return VK_ERROR_DEVICE_LOST; }
+		if (_stopping) { return VK_ERROR_OUT_OF_DATE_KHR; }
+		image->_availability = { _swapchain->getNextAcquisitionID(), false };
+	}
+	// Allocation may block. Revalidate before reserving a semaphore value,
+	// and return this same status after signaling, even on a concurrent resize.
+	VkResult status;
+	@autoreleasepool {
+		id<MTLCommandBuffer> cb = nil;
+		bool needsBuffer = semaphore && semaphore->isUsingCommandEncoding();
+		if (needsBuffer) {
+			cb = image->getDevice()->getAnyQueue()->getMTLCommandBuffer(kMVKCommandUseAcquireNextImage, true);
+		}
+		{
+			lock_guard<mutex> lock(_lock);
+			if (_deviceLost) { status = VK_ERROR_DEVICE_LOST; }
+			else if (_stopping) { status = VK_ERROR_OUT_OF_DATE_KHR; }
+			else {
+				status = _swapchain->getSurfaceStatus();
+				VkResult deviceStatus = _swapchain->getDevice()->getConfigurationResult();
+				if (deviceStatus < 0) { status = deviceStatus; }
+			}
+		}
+		if (status < 0 || (needsBuffer && !cb)) {
+			recycle(image);
+			return status < 0 ? status : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		}
+		if (semaphore) {
+			uint64_t token = semaphore->deferSignal();
+			semaphore->encodeDeferredSignal(cb, token);
+		}
+		[cb commit];
+	}
+	*pIndex = image->_swapchainIndex;
+	if (fence) { fence->signal(); }
+	return status;
+}
+
+void MVKSwapchainPresenter::recycle(MVKPresentableSwapchainImage* image) {
+	{
+		lock_guard<mutex> lock(_lock);
+		image->_availability.isAvailable = true;
+	}
+	_changed.notify_all();
+}
+
+void MVKSwapchainPresenter::retire(Present* frame) {
+	auto* image = frame->info.presentableImage;
+	{
+		lock_guard<mutex> lock(_lock);
+		if (_inFlight == frame) {
+			_inFlight = nullptr;
+			scheduleLocked();
+		}
+		// A superseded frame can release its slot while an earlier copy runs.
+		// Only the contiguous retired prefix may signal fences and present IDs.
+		image->_availability.isAvailable = true;
+		frame->info.presentableImage = nullptr;
+		frame->retired = true;
+		while (!_orderedPresents.empty() && _orderedPresents.front().retired) {
+			auto& info = _orderedPresents.front().info;
+			if (info.fence) {
+				info.fence->signal();
+				info.fence->release();
+			}
+			if (_swapchain) { _swapchain->notifyPresentComplete(info); }
+			_orderedPresents.pop_front();
+		}
+	}
+	_changed.notify_all();
+	image->release();
+}
+
+// MVKQueuePresentSurfaceSubmission has already encoded all semaphore waits.
+VkResult MVKSwapchainPresenter::submit(id<MTLCommandBuffer> mtlCmdBuff, MVKImagePresentInfo info) {
+	if (!mtlCmdBuff) { return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+	Present* frame;
+	{
+		lock_guard<mutex> lock(_lock);
+		_orderedPresents.push_back({ info, ++_submitted });
+		frame = &_orderedPresents.back();
+		info.presentableImage->retain();
+		if (info.fence) { info.fence->retain(); }
+	}
+	auto presenter = shared_from_this();
+	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> cb) {
+		presenter->publish(frame, cb.status == MTLCommandBufferStatusCompleted);
+	}];
+	return VK_SUCCESS;
+}
+
+void MVKSwapchainPresenter::publish(Present* frame, bool completed) {
+	// A late completion on another queue must not replace a newer frame,
+	// even if the worker has already claimed that newer frame.
+	{
+		lock_guard<mutex> lock(_lock);
+		if (completed && !_stopping && !_deviceLost && frame->serial > _lastCompleted) {
+			_lastCompleted = frame->serial;
+			std::swap(_ready, frame);
+			scheduleLocked();
+		}
+	}
+	if (frame) { retire(frame); }
+}
+
+// At most one step pending or copying. Never park the serial queue waiting
+// for work, a GPU callback, or an acquire. Enqueue under the admission lock.
+void MVKSwapchainPresenter::scheduleLocked() {
+	if (_scheduled || _inFlight || _stopping || !_ready) { return; }
+	_scheduled = true;
+	auto presenter = shared_from_this();
+	dispatch_group_async(_executor->work, _executor->queue, ^{
+		presenter->run();
+	});
+}
+
+void MVKSwapchainPresenter::run() {
+	{
+		lock_guard<mutex> lock(_lock);
+		if (_stopping) { return; }
+	}
+
+	// Leave _ready replaceable throughout the drawable wait.
+	id<CAMetalDrawable> drawable = [_layer nextDrawable];
+	Present* frame;
+	id<MTLTexture> src = nil;
+	{
+		lock_guard<mutex> lock(_lock);
+		if (_stopping) { return; }
+		_scheduled = false;
+		frame = std::exchange(_ready, nullptr);
+		_inFlight = frame;
+		src = frame->info.presentableImage->_mtlTexturePrivate;
+	}
+	if ( !drawable || !src || !present(frame, src, drawable) ) { retire(frame); }
+}
+
+bool MVKSwapchainPresenter::present(Present* frame, id<MTLTexture> src, id<CAMetalDrawable> drawable) {
+	id<MTLTexture> dst = drawable.texture;
+	if ( !dst || src.pixelFormat != dst.pixelFormat ) { return false; }
+	{
+		lock_guard<mutex> lock(_lock);
+		if (_stopping || _deviceLost) { return false; }
+	}
+
+	id<MTLCommandBuffer> cb = [_queue commandBuffer];
+	if (!cb) { return false; }
+	cb.label = @"MoltenVK present swapchain image";
+	MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = dst;
+	pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor: pass];
+	if ( !enc ) { return false; }
+	enc.label = @"MoltenVK copy swapchain image to drawable";
+	[enc setRenderPipelineState: _pipeline];
+	[enc setFragmentTexture: src atIndex: 0];
+	[enc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 3];
+	[enc endEncoding];
+
+	// A stop before admission discards the drawable. After admission the
+	// serial queue orders presentDrawable and commit before reconfiguration.
+	// Do not hold the mutex or use the swapchain across either Metal call.
+	auto info = frame->info;
+	{
+		lock_guard<mutex> lock(_lock);
+		if (_stopping || _deviceLost || _swapchain->getCAMetalLayer() != _layer) { return false; }
+		// Reserve ordering ahead of the device teardown marker before allowing detach.
+		[cb enqueue];
+#if !MVK_OS_SIMULATOR
+		_swapchain->beginPresentation(info);
+#endif
+	}
+	trackDisplay(info, drawable);
+	auto presenter = shared_from_this();
+	[cb addCompletedHandler: ^(id<MTLCommandBuffer> completed) {
+		presenter->retire(frame);
+	}];
+	if (info.desiredPresentTime) {
+		[cb presentDrawable: drawable atTime: (double)info.desiredPresentTime * 1.0e-9];
+	} else {
+		[cb presentDrawable: drawable];
+	}
+	[cb commit];
+	return true;
+}
+
+void MVKSwapchainPresenter::trackDisplay(MVKImagePresentInfo info, id<CAMetalDrawable> drawable) {
+#if !MVK_OS_SIMULATOR
+	// Display callbacks may lag image reuse. Keep the start time local to
+	// this drawable and release the image even if Metal discards the block.
+	uint64_t beginTime = mvkGetRuntimeNanoseconds();
+	info.presentableImage->retain();
+	shared_ptr<MVKPresentableSwapchainImage> image(info.presentableImage,
+												 [](MVKPresentableSwapchainImage* img) { img->release(); });
+	[drawable addPresentedHandler: ^(id<MTLDrawable> drwbl) {
+		lock_guard<mutex> lock(image->_detachmentLock);
+		if (image->_swapchain) {
+			double t = drwbl.presentedTime;
+			uint64_t ns = (t > 0.0) ? (uint64_t)(t * 1.0e9) : 0;
+			image->_swapchain->endPresentation(info, beginTime, ns);
+		}
+	}];
+#endif
+}
+
+
+// Direct presentation still acquires lazily. If switching back while
+// the previous presenter is busy, include handoff in the drawable attempt.
+// Keep this bounded even if Core Animation is waiting for the main loop.
+// The caller already handles nil drawables and limits retries.
+id<CAMetalDrawable> MVKSwapchain::getDirectDrawable() {
+	if (_layerConfigured && !_layerConfigured->load()) {
+		auto deadline = dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC);
+		if (dispatch_group_wait(_presentationQueue->work, deadline)) { return nil; }
+	}
+	return getCAMetalLayer().nextDrawable;
+}
+
+VkResult MVKSwapchain::queuePresentation(id<MTLCommandBuffer> mtlCmdBuff, MVKImagePresentInfo presentInfo) {
+	if (mtlCmdBuff) { renderWatermark(presentInfo.presentableImage->getMTLTexture(0), mtlCmdBuff); }
+	return _presenter->submit(mtlCmdBuff, presentInfo);
+}
 
 
 #pragma mark -
@@ -83,6 +530,10 @@ VkResult MVKSwapchain::acquireNextImage(uint64_t timeout,
 	if ( _device->getConfigurationResult() != VK_SUCCESS ) { return _device->getConfigurationResult(); }
 	if ( getIsSurfaceLost() ) { return VK_ERROR_SURFACE_LOST_KHR; }
 
+	if (_presenter) {
+		return _presenter->acquire(timeout, (MVKSemaphore*)semaphore, (MVKFence*)fence, pImageIndex);
+	}
+
 	// Find the image that has the shortest wait by finding the smallest availability measure.
 	MVKPresentableSwapchainImage* minWaitImage = nullptr;
 	MVKSwapchainImageAvailability minAvailability = { kMVKUndefinedLargeUInt64, false };
@@ -105,7 +556,9 @@ VkResult MVKSwapchain::acquireNextImage(uint64_t timeout,
 
 VkResult MVKSwapchain::releaseImages(const VkReleaseSwapchainImagesInfoKHR* pReleaseInfo) {
 	for (uint32_t imgIdxIdx = 0; imgIdxIdx < pReleaseInfo->imageIndexCount; imgIdxIdx++) {
-		getPresentableImage(pReleaseInfo->pImageIndices[imgIdxIdx])->makeAvailable();
+		auto* image = getPresentableImage(pReleaseInfo->pImageIndices[imgIdxIdx]);
+		if (_presenter) { _presenter->recycle(image); }
+		else { image->makeAvailable(); }
 	}
 
 	return _surface->getConfigurationResult();
@@ -131,6 +584,8 @@ VkResult MVKSwapchain::getSurfaceStatus() {
 // since the swapchain was created, and the surface will not need to be scaled when composited.
 bool MVKSwapchain::hasOptimalSurface() {
 	if (_isDeliberatelyScaled || isHeadless()) { return true; }
+	// The previous layer size is not evidence of a resize during handoff.
+	if (_layerConfigured && !_layerConfigured->load()) { return true; }
 
 	VkExtent2D surfExtent = _surface->getExtent();
 	return (mvkVkExtent2DsAreEqual(surfExtent, _imageExtent) &&
@@ -258,10 +713,11 @@ void MVKSwapchain::beginPresentation(const MVKImagePresentInfo& presentInfo) {
 
 void MVKSwapchain::endPresentation(const MVKImagePresentInfo& presentInfo, uint64_t beginPresentTime, uint64_t actualPresentTime) {
 	_unpresentedImageCount--;
-
+	if ( !actualPresentTime && isHeadless() ) { actualPresentTime = mvkGetRuntimeNanoseconds(); }
 	std::lock_guard<std::mutex> lock(_presentHistoryLock);
 
 	markFrameInterval();
+	if ( !actualPresentTime ) { return; }	// A dropped drawable has no display timing sample.
 	if (_presentHistoryCount < kMaxPresentationHistory) {
 		_presentHistoryCount++;
 	} else {
@@ -296,7 +752,15 @@ void MVKSwapchain::forceUnpresentedImageCompletion() {
 }
 
 void MVKSwapchain::setLayerNeedsDisplay(const VkPresentRegionKHR* pRegion) {
+	// The presenter redraws the whole drawable on its serial queue.
+	if (_presenter || (_presentationQueue && _surface->_activeSwapchain.load(memory_order_acquire) != this)) { return; }
 	auto* mtlLayer = getCAMetalLayer();
+	if (_layerConfigured && !_layerConfigured->load()) {
+		dispatchLayerUpdate(_presentationQueue, ^{
+			[mtlLayer setNeedsDisplay];
+		});
+		return;
+	}
 	if (!pRegion || pRegion->rectangleCount == 0) {
 		[mtlLayer setNeedsDisplay];
 		return;
@@ -337,6 +801,7 @@ static inline CIE1931XY VkXYColorEXTToCIE1931XY(VkXYColorEXT xy) {
 
 void MVKSwapchain::setHDRMetadataEXT(const VkHdrMetadataEXT& metadata) {
 #if MVK_MACOS
+	if (_presentationQueue && _surface->_activeSwapchain.load(memory_order_acquire) != this) { return; }
 	// We were given metadata as floats, but CA wants it as specified in H.265.
 	// More specifically, it wants "Mastering display colour volume" (D.2.28) and
 	// "Content light level information" (D.2.35) SEI messages, with big-endian
@@ -378,8 +843,15 @@ void MVKSwapchain::setHDRMetadataEXT(const VkHdrMetadataEXT& metadata) {
                                                                     contentInfo: lightLevelData
                                                              opticalOutputScale: 1];
         auto* mtlLayer = getCAMetalLayer();
-        mtlLayer.EDRMetadata = caMetadata;
-        mtlLayer.wantsExtendedDynamicRangeContent = YES;
+        auto applyMetadata = ^{
+            mtlLayer.EDRMetadata = caMetadata;
+            mtlLayer.wantsExtendedDynamicRangeContent = YES;
+        };
+        if (_presenter || (_layerConfigured && !_layerConfigured->load())) {
+            dispatchLayerUpdate(_presentationQueue, applyMetadata);
+        } else {
+            applyMetadata();
+        }
     }
 	[colorVolData release];
 	[lightLevelData release];
@@ -389,19 +861,43 @@ void MVKSwapchain::setHDRMetadataEXT(const VkHdrMetadataEXT& metadata) {
 
 #pragma mark Construction
 
+static const char* getPresentModeName(VkPresentModeKHR mode) {
+	switch (mode) {
+		case VK_PRESENT_MODE_IMMEDIATE_KHR:                 return "IMMEDIATE";
+		case VK_PRESENT_MODE_MAILBOX_KHR:                   return "MAILBOX";
+		case VK_PRESENT_MODE_FIFO_KHR:                      return "FIFO";
+		case VK_PRESENT_MODE_FIFO_RELAXED_KHR:              return "FIFO_RELAXED";
+		case VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR:     return "SHARED_DEMAND_REFRESH";
+		case VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR: return "SHARED_CONTINUOUS_REFRESH";
+		default:                                            return "UNKNOWN";
+	}
+}
+
+static const char* getSemaphoreStyleName(MVKSemaphoreStyle style) {
+	switch (style) {
+		case MVKSemaphoreStyleUseMTLEvent:  return "MTLEvent";
+		case MVKSemaphoreStyleUseEmulation: return "Emulation";
+		case MVKSemaphoreStyleSingleQueue:  return "SingleQueue";
+	}
+	return "Unknown";
+}
+
 MVKSwapchain::MVKSwapchain(MVKDevice* device, const VkSwapchainCreateInfoKHR* pCreateInfo)
 	: MVKVulkanAPIDeviceObject(device),
 	_surface((MVKSurface*)pCreateInfo->surface),
 	_imageExtent(pCreateInfo->imageExtent) {
 
-	// Check if oldSwapchain is properly set
+	setConfigurationResult(_device->getConfigurationResult());
+	setConfigurationResult(_surface->getConfigurationResult());
+	if (!wasConfigurationSuccessful()) { return; }
+
+	// Claim the surface before changing the previous owner's presentation state.
 	auto* oldSwapchain = (MVKSwapchain*)pCreateInfo->oldSwapchain;
-	if (oldSwapchain == _surface->_activeSwapchain) {
-		_surface->setActiveSwapchain(this);
-	} else {
+	if (!_surface->replaceActiveSwapchain(oldSwapchain, this)) {
 		setConfigurationResult(reportError(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR, "vkCreateSwapchainKHR(): pCreateInfo->oldSwapchain does not match the VkSwapchain that is in use by the surface"));
-		return;
 	}
+	if (!wasConfigurationSuccessful()) { return; }
+	if (oldSwapchain && oldSwapchain->_presenter) { oldSwapchain->_presenter->stop(); }
 
 	memset(_presentTimingHistory, 0, sizeof(_presentTimingHistory));
 
@@ -437,8 +933,54 @@ MVKSwapchain::MVKSwapchain(MVKDevice* device, const VkSwapchainCreateInfoKHR* pC
 	uint32_t imgCnt = mvkClamp(pCreateInfo->minImageCount,
 							   mtlFeats.minSwapchainImageCount,
 							   mtlFeats.maxSwapchainImageCount);
+	// Preserve direct presentation for any swapchain that can switch to FIFO.
+	bool decouple = false;
+	const char* decoupleReason = nullptr;
+	if (getMVKConfig().decoupledPresentation) {
+		auto* physDev = getPhysicalDevice();
+		bool hasMixedCompatibleModes = false;
+		for (auto mode : _compatiblePresentModes) {
+			if (mode != pCreateInfo->presentMode) {
+				hasMixedCompatibleModes = true;
+				break;
+			}
+		}
+		if (!physDev->canUseDecoupledPresentation(_surface)) {
+			decoupleReason = physDev->supportsDecoupledPresentation() ? "headless" : "unsupported_platform";
+		} else if (pCreateInfo->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR) {
+			decoupleReason = "present_mode";
+		} else if (hasMixedCompatibleModes) {
+			decoupleReason = "mixed_compatible_modes";
+		} else {
+			decouple = true;
+			decoupleReason = "active";
+		}
+	}
+	if (decouple) {
+		_presenter.reset(new MVKSwapchainPresenter(this), MVKSwapchainPresenter::dispose);
+		// Reserve room for one copy, one ready image and one producer.
+		imgCnt = mtlFeats.maxSwapchainImageCount;
+	}
+	if (decoupleReason) {
+		MVKLogInfo("Swapchain presentation: decoupled=%s, reason=%s, presentMode=%s, compatibleModesCount=%u, semaphoreStyle=%s, imageCount=%u.",
+				   decouple ? "enabled" : "disabled",
+				   decoupleReason,
+				   getPresentModeName(pCreateInfo->presentMode),
+				   (uint32_t)_compatiblePresentModes.size(),
+				   getSemaphoreStyleName(getPhysicalDevice()->getVkSemaphoreStyle()),
+				   imgCnt);
+	}
+	_presentationQueue = [getPresentationQueue(getCAMetalLayer(), decouple) retain];
+	if (decouple && !_presentationQueue) {
+		setConfigurationResult(VK_ERROR_SURFACE_LOST_KHR);
+		return;
+	}
 	initCAMetalLayer(pCreateInfo, pScalingInfo, imgCnt);
-    initSurfaceImages(pCreateInfo, imgCnt);		// After initCAMetalLayer()
+	if (!wasConfigurationSuccessful()) { return; }
+	initSurfaceImages(pCreateInfo, imgCnt);
+	if (_presenter && wasConfigurationSuccessful()) {
+		setConfigurationResult(_presenter->start());
+	}
 }
 
 // kCAGravityResize is the Metal default
@@ -486,90 +1028,111 @@ void MVKSwapchain::initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
 	auto* mtlLayer = getCAMetalLayer();
 	if ( !mtlLayer || getIsSurfaceLost() ) { return; }
 
-	VkExtent2D prevSurfaceExtent = _surface->getExtent();
-	auto* oldSwapchain = (MVKSwapchain*)pCreateInfo->oldSwapchain;
-
-	// Because of a regression in Metal, the most recent one or two presentations may not
-	// complete and call back. Changing the CAMetalLayer drawableSize will force any incomplete
-	// presentations on the oldSwapchain to complete and call back, but if the drawableSize
-	// is not changing from the previous, we need to force those completions before resetting
-	// the layer to the same size on the replacement swapchain.
-	if (oldSwapchain && mvkVkExtent2DsAreEqual(pCreateInfo->imageExtent, prevSurfaceExtent)) {
-		oldSwapchain->forceUnpresentedImageCompletion();
-	}
-
-	auto minMagFilter = getMVKConfig().swapchainMinMagFilterUseNearest ? kCAFilterNearest : kCAFilterLinear;
-	mtlLayer.drawableSize = mvkCGSizeFromVkExtent2D(_imageExtent);
-	mtlLayer.device = getMTLDevice();
-	mtlLayer.pixelFormat = getPixelFormats()->getMTLPixelFormat(pCreateInfo->imageFormat);
-	mtlLayer.maximumDrawableCount = imgCnt;
-	mtlLayer.displaySyncEnabledMVK = (pCreateInfo->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR);
-	mtlLayer.minificationFilter = minMagFilter;
-	mtlLayer.magnificationFilter = minMagFilter;
-	mtlLayer.contentsGravity = getCALayerContentsGravity(pScalingInfo);
-	mtlLayer.framebufferOnly = !mvkIsAnyFlagEnabled(pCreateInfo->imageUsage, (VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-																			  VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-																			  VK_IMAGE_USAGE_SAMPLED_BIT |
-																			  VK_IMAGE_USAGE_STORAGE_BIT)) &&
-								!mvkAreAllFlagsEnabled(pCreateInfo->flags, VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR);
-
-	if (pCreateInfo->compositeAlpha != VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) {
-		mtlLayer.opaque = pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-	}
-
+	// Resolve caller-owned data and validate the color space synchronously.
+	// No Vulkan object or pointer into the pNext chain escapes creation.
+	CFStringRef colorSpace = nullptr;
+	BOOL extendedRange = NO;
 	switch (pCreateInfo->imageColorSpace) {
 		case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceSRGB;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = NO;
+			colorSpace = kCGColorSpaceSRGB;
 			break;
 		case VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceDisplayP3;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
+			colorSpace = kCGColorSpaceDisplayP3;
+			extendedRange = YES;
 			break;
 		case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceExtendedLinearSRGB;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
+			colorSpace = kCGColorSpaceExtendedLinearSRGB;
+			extendedRange = YES;
 			break;
 		case VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceExtendedSRGB;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
+			colorSpace = kCGColorSpaceExtendedSRGB;
+			extendedRange = YES;
 			break;
 		case VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceExtendedLinearDisplayP3;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
+			colorSpace = kCGColorSpaceExtendedLinearDisplayP3;
+			extendedRange = YES;
 			break;
 		case VK_COLOR_SPACE_DCI_P3_NONLINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceDCIP3;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
+			colorSpace = kCGColorSpaceDCIP3;
+			extendedRange = YES;
 			break;
 		case VK_COLOR_SPACE_BT709_NONLINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceITUR_709;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = NO;
+			colorSpace = kCGColorSpaceITUR_709;
 			break;
 		case VK_COLOR_SPACE_BT2020_LINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceExtendedLinearITUR_2020;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
+			colorSpace = kCGColorSpaceExtendedLinearITUR_2020;
+			extendedRange = YES;
 			break;
 		case VK_COLOR_SPACE_HDR10_ST2084_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceITUR_2100_PQ;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
+			colorSpace = kCGColorSpaceITUR_2100_PQ;
+			extendedRange = YES;
 			break;
 		case VK_COLOR_SPACE_HDR10_HLG_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceITUR_2100_HLG;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = YES;
+			colorSpace = kCGColorSpaceITUR_2100_HLG;
+			extendedRange = YES;
 			break;
 		case VK_COLOR_SPACE_ADOBERGB_NONLINEAR_EXT:
-			mtlLayer.colorspaceNameMVK = kCGColorSpaceAdobeRGB1998;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = NO;
+			colorSpace = kCGColorSpaceAdobeRGB1998;
 			break;
 		case VK_COLOR_SPACE_PASS_THROUGH_EXT:
-			mtlLayer.colorspace = nil;
-			mtlLayer.wantsExtendedDynamicRangeContentMVK = NO;
 			break;
 		default:
 			setConfigurationResult(reportError(VK_ERROR_FORMAT_NOT_SUPPORTED, "vkCreateSwapchainKHR(): Metal does not support VkColorSpaceKHR value %d.", pCreateInfo->imageColorSpace));
-			break;
+			return;
 	}
+
+	auto* oldSwapchain = (MVKSwapchain*)pCreateInfo->oldSwapchain;
+	bool forceCompletion = oldSwapchain && oldSwapchain->_unpresentedImageCount.load();
+	auto minMagFilter = getMVKConfig().swapchainMinMagFilterUseNearest ? kCAFilterNearest : kCAFilterLinear;
+	auto gravity = getCALayerContentsGravity(pScalingInfo);
+	auto size = mvkCGSizeFromVkExtent2D(_imageExtent);
+	auto device = getMTLDevice();
+	auto format = getPixelFormats()->getMTLPixelFormat(pCreateInfo->imageFormat);
+	auto alpha = pCreateInfo->compositeAlpha;
+	bool sync = pCreateInfo->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR;
+	bool framebufferOnly = !mvkIsAnyFlagEnabled(pCreateInfo->imageUsage, (VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+																		 VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+																		 VK_IMAGE_USAGE_SAMPLED_BIT |
+																		 VK_IMAGE_USAGE_STORAGE_BIT)) &&
+						   !mvkAreAllFlagsEnabled(pCreateInfo->flags, VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR);
+
+	auto* executor = _presentationQueue;
+	bool decoupled = !!_presenter;
+	bool enqueue = decoupled || (executor && dispatch_group_wait(executor->work, DISPATCH_TIME_NOW));
+	if (enqueue) { _layerConfigured = make_shared<atomic<bool>>(false); }
+	auto configure = ^{
+		// Force callbacks for same-size replacement only after the previous
+		// presenter has finished its last CPU step.
+		if (forceCompletion && CGSizeEqualToSize(size, mtlLayer.drawableSize)) {
+			mtlLayer.drawableSize = { 1, 1 };
+		}
+		if (decoupled && [mtlLayer respondsToSelector: @selector(setAllowsNextDrawableTimeout:)]) {
+			if (!executor->timeoutOverridden) {
+				executor->previousTimeout = mtlLayer.allowsNextDrawableTimeout;
+				executor->timeoutOverridden = YES;
+			}
+			mtlLayer.allowsNextDrawableTimeout = YES;
+		} else if (executor) {
+			restoreDrawableTimeout(executor, mtlLayer);
+		}
+		mtlLayer.drawableSize = size;
+		mtlLayer.device = device;
+		mtlLayer.pixelFormat = format;
+		mtlLayer.maximumDrawableCount = imgCnt;
+		mtlLayer.displaySyncEnabledMVK = sync;
+		mtlLayer.minificationFilter = minMagFilter;
+		mtlLayer.magnificationFilter = minMagFilter;
+		mtlLayer.contentsGravity = gravity;
+		mtlLayer.framebufferOnly = decoupled || framebufferOnly;
+		if (alpha != VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) {
+			mtlLayer.opaque = alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+		}
+		if (colorSpace) { mtlLayer.colorspaceNameMVK = colorSpace; }
+		else { mtlLayer.colorspace = nil; }
+		mtlLayer.wantsExtendedDynamicRangeContentMVK = extendedRange;
+	};
+	if (enqueue) { dispatchLayerUpdate(executor, configure, _layerConfigured); }
+	else { configure(); }
 
 	// TODO: set additional CAMetalLayer properties before extracting drawables:
 	//	- presentsWithTransaction
@@ -577,7 +1140,7 @@ void MVKSwapchain::initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
 }
 
 // Initializes the array of images used for the surface of this swapchain.
-// The CAMetalLayer should already be initialized when this is called.
+// Private images can be initialized while the layer handoff is pending.
 void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo, uint32_t imgCnt) {
 
     if ( _device->getConfigurationResult() != VK_SUCCESS ) { return; }
@@ -620,14 +1183,18 @@ void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo
 		mvkEnableFlags(imgInfo.flags, VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT);
 	}
 
-	// The VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR flag is ignored, because
-	// swapchain image memory allocation is provided by a MTLDrawable, which is retrieved
-	// lazily, and hence is already deferred (or as deferred as we can make it).
+	// Direct presentation retrieves drawables lazily. Private images are
+	// allocated up front even when deferred allocation is permitted.
 
 	for (uint32_t imgIdx = 0; imgIdx < imgCnt; imgIdx++) {
 		_presentableImages.push_back(_device->createPresentableSwapchainImage(&imgInfo, this, imgIdx, nullptr));
+		if (_presenter) { setConfigurationResult(_presentableImages[imgIdx]->getConfigurationResult()); }
 	}
 
+	if (_layerConfigured && !_layerConfigured->load()) {
+		MVKLogInfo("Created %d swapchain images with size (%d, %d) during layer handoff.", imgCnt, imgExtent.width, imgExtent.height);
+		return;
+	}
 	auto* mtlLayer = getCAMetalLayer();
 	if (mtlLayer) {
 		NSString* screenName = @"Main Screen";
@@ -646,17 +1213,30 @@ void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo
 }
 
 void MVKSwapchain::destroy() {
+	if (_presenter) { _presenter->detach(); }
 	// If this swapchain was not replaced by a new swapchain, remove this swapchain
 	// from the surface, and force any outstanding presentations to complete.
-	if (_surface->_activeSwapchain == this) {
-		_surface->_activeSwapchain = nullptr;
-		forceUnpresentedImageCompletion();
+	if (_surface->replaceActiveSwapchain(this, nullptr)) {
+		if (_presentationQueue) {
+			auto* executor = _presentationQueue;
+			auto* layer = getCAMetalLayer();
+			bool forceCompletion = _unpresentedImageCount.load() != 0;
+			if (layer) {
+				dispatchLayerUpdate(executor, ^{
+					if (forceCompletion) { layer.drawableSize = { 1, 1 }; }
+					restoreDrawableTimeout(executor, layer);
+				});
+			}
+		} else {
+			forceUnpresentedImageCompletion();
+		}
 	}
 	for (auto& img : _presentableImages) { _device->destroyPresentableSwapchainImage(img, NULL); }
 	MVKVulkanAPIDeviceObject::destroy();
 }
 
 MVKSwapchain::~MVKSwapchain() {
+	[_presentationQueue release];
     if (_licenseWatermark) { _licenseWatermark->destroy(); }
 }
 
