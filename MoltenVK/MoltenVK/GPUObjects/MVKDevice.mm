@@ -39,6 +39,16 @@
 #include <sys/stat.h>
 #include <cmath>
 
+#include <objc/message.h>
+
+// Some drivers report a GPU family above what the hardware does (e.g. the iPadOS A8X driver hosted on
+// macOS reports Apple5/Mac2), but answer the per-feature queries truthfully. Trust a feature query that
+// says NO over what the family implies. A device that does not implement the query is left alone.
+static bool mvkDeviceDoesNotSupport(id<MTLDevice> mtlDev, SEL sel) {
+	return [mtlDev respondsToSelector: sel] && !((BOOL (*)(id, SEL))objc_msgSend)(mtlDev, sel);
+}
+
+
 using namespace std;
 
 
@@ -2732,6 +2742,13 @@ void MVKPhysicalDevice::initMetalFeatures() {
 	_metalFeatures.descriptorSetArgumentBuffers = (mvkOSVersionIsAtLeast(11.0, 16.0, 1.0) ||
 													_properties.vendorID == kIntelVendorId);
 
+	// An Apple2-class GPU (no base vertex/instance) runs an iOS driver older than Metal 3, which is why
+	// descriptor set argument buffers are not used on iOS before 16.0. The same driver hosted on macOS
+	// (iPadOS A8X driver) hangs the GPU with them, so treat it the same way.
+	if (_gpuCapabilities.isAppleGPU && mvkDeviceDoesNotSupport(_mtlDevice, @selector(supportsBaseVertexInstanceDrawing))) {
+		_metalFeatures.descriptorSetArgumentBuffers = false;
+	}
+
 	// Argument encoders are not needed if Metal 3 plus Tier 2 argument buffers.
 	_metalFeatures.needsArgumentBufferEncoders = !(mvkOSVersionIsAtLeast(13.0, 16.0, 1.0) &&
 													supportsMTLGPUFamily(Metal3) &&
@@ -2765,6 +2782,30 @@ void MVKPhysicalDevice::initMetalFeatures() {
 		_argumentBufferSizes = {};
 	}
 
+	// Per-feature queries override the family (see mvkDeviceDoesNotSupport()).
+	if (mvkDeviceDoesNotSupport(_mtlDevice, @selector(supportsLayeredRendering))) {
+		_metalFeatures.layeredRendering = false;
+		_metalFeatures.multisampleLayeredRendering = false;
+	}
+	if (mvkDeviceDoesNotSupport(_mtlDevice, @selector(supportsBaseVertexInstanceDrawing))) {
+		_metalFeatures.baseVertexInstanceDrawing = false;
+	}
+	if (mvkDeviceDoesNotSupport(_mtlDevice, @selector(supportsIndirectDrawAndDispatch))) {
+		_metalFeatures.indirectDrawing = false;
+		_metalFeatures.indirectTessellationDrawing = false;
+	}
+	if (mvkDeviceDoesNotSupport(_mtlDevice, @selector(supportsNonUniformThreadgroupSize))) {
+		_metalFeatures.nonUniformThreadgroups = false;
+	}
+	if (mvkDeviceDoesNotSupport(_mtlDevice, @selector(supportsQuadGroup))) {
+		_metalFeatures.quadPermute = false;
+		_metalFeatures.simdPermute = false;
+		_metalFeatures.simdReduction = false;
+	}
+	if (mvkDeviceDoesNotSupport(_mtlDevice, @selector(supportsPlacementHeaps))) {
+		_metalFeatures.placementHeaps = false;
+	}
+
 	// Set features for all platforms based on previous settings.
 	// Bump resources up for Tier2 GPU, to meet Vulkan conformance.
 	// Affects push constants limit so keep it reasonable.
@@ -2786,6 +2827,7 @@ void MVKPhysicalDevice::initMetalFeatures() {
 	_metalFeatures.ioSurfaces = true;
 	_metalFeatures.renderWithoutAttachments = true;
 }
+
 
 bool MVKPhysicalDevice::isTier2MetalArgumentBuffers() {
 	return _isUsingMetalArgumentBuffers && (_metalFeatures.argumentBuffersTier >= MTLArgumentBuffersTier2);
@@ -2863,6 +2905,19 @@ void MVKPhysicalDevice::initFeatures() {
 		_features.shaderResourceMinLod = true;
 		_features.shaderInt64 = true;
     }
+
+	// Per-feature queries override the family (see mvkDeviceDoesNotSupport()).
+	// Tessellation needs Apple3 (same tier as base vertex/instance), cube arrays need Apple4 (same tier as quad-groups).
+	if (mvkDeviceDoesNotSupport(_mtlDevice, @selector(supportsBaseVertexInstanceDrawing))) {
+		_features.tessellationShader = false;
+		_features.shaderTessellationAndGeometryPointSize = false;
+	}
+	if (mvkDeviceDoesNotSupport(_mtlDevice, @selector(supportsQuadGroup))) {
+		_features.imageCubeArray = false;
+	}
+	if (mvkDeviceDoesNotSupport(_mtlDevice, @selector(supportsViewportAndScissorArray))) {
+		_features.multiViewport = false;
+	}
 
 	// Additional non-extension Vulkan 1.2 features.
 	mvkClear(&_vulkan12NoExtFeatures);		// Start with everything cleared
